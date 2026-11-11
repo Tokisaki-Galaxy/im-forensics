@@ -101,6 +101,18 @@ def build_parser() -> argparse.ArgumentParser:
     sns_p.add_argument("--target-name", default=None, help="强制覆盖目标联系人的展示名")
     sns_p.add_argument("--download-media", action="store_true", help="并发下载图片/视频并自动解密")
 
+    # 7. 本地图片消息导出 (media)
+    media_p = subparsers.add_parser("media", help="导出联系人的本地图片消息并解密 .dat (微信 4.x AES 加密)")
+    media_p.add_argument("-c", "-t", "--contact", "--target", dest="contact", required=True, help="目标联系人 (微信ID/备注名/昵称)")
+    media_p.add_argument("-s", "--since", "--start", dest="since", default=None, help="起始时间 (例如 2026-08-01, 0801)")
+    media_p.add_argument("-u", "-e", "--until", "--end", dest="until", default=None, help="截止时间 (例如 2026-09-10, 0910)")
+    media_p.add_argument("-o", "--output-dir", "--out-dir", dest="output_dir", required=True, help="图片输出目录")
+    media_p.add_argument("-d", "--db-dir", default=None, help="解密后的微信数据库目录")
+    media_p.add_argument("--attach-root", default=None, help="原始 msg/attach 目录 (默认从数据库目录推断)")
+    media_p.add_argument("--prefer", default="hd,mid,thumb", help="清晰度优先级 (hd,mid,thumb)")
+    media_p.add_argument("--ffmpeg", default=None, help="ffmpeg 可执行文件路径 (用于转换 wxgf 容器, 默认从 PATH 查找)")
+    media_p.add_argument("--json", action="store_true", help="以结构化 JSON 输出结果")
+
     return parser
 
 
@@ -313,6 +325,44 @@ def handle_sns(args: argparse.Namespace) -> None:
     )
 
 
+def handle_media(args: argparse.Namespace) -> None:
+    try:
+        from im_forensics.wechat.media.image_export import ImageExportService
+    except ImportError:
+        from media.image_export import ImageExportService
+
+    service = ImageExportService(
+        db_dir=args.db_dir, attach_root=args.attach_root, ffmpeg_path=args.ffmpeg
+    )
+    prefer = tuple(x.strip() for x in args.prefer.split(",") if x.strip())
+    res = service.export(
+        contact=args.contact,
+        out_dir=args.output_dir,
+        since=args.since,
+        until=args.until,
+        prefer=prefer,
+    )
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    print("=" * 66)
+    print(f"图片导出: {res['contact']} ({res['wxid']})")
+    print("=" * 66)
+    print(f"  密钥    : {res['key']}")
+    print(f"  图片消息: {res['total']} 条，已导出 {res['exported']} 张")
+    by = res["by_quality"]
+    print(f"  清晰度  : 原图 {by['hd']} / 中图 {by['mid']} / 缩略图 {by['thumb']} / 无本地缓存 {by['none']}")
+    print(f"  输出目录: {args.output_dir}")
+    print("-" * 66)
+    for m in res["messages"]:
+        flag = m["quality"] if m["output_file"] else "缺失"
+        size = f"{m['output_size'] / 1024:.0f}KB" if m["output_size"] else m["note"]
+        print(f"  [{m['time']}] {flag:<5} {size}")
+    print("=" * 66)
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -329,6 +379,8 @@ def main() -> None:
         handle_rank(args)
     elif args.subcommand == "sns":
         handle_sns(args)
+    elif args.subcommand == "media":
+        handle_media(args)
 
 
 if __name__ == "__main__":

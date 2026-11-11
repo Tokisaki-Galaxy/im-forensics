@@ -43,6 +43,9 @@ wechat-cli analyze -c "张三" -o "analysis.json"
 
 # 导出格式化表格或紧凑 CSV
 wechat-cli export -c "张三" --format both
+
+# 导出某联系人的图片消息并解密 .dat（微信 4.x AES 加密）
+wechat-cli media -c "张三" --attach-root "<原始数据目录>\msg\attach" -o exports/media
 ```
 
 ### 2. QQ NT CLI (`qqnt-cli`)
