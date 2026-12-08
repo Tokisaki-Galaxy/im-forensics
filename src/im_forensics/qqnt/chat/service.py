@@ -27,6 +27,7 @@ class C2CMessage:
     is_self: bool
     sender_name: str
     msg_type: int
+    is_system: bool
     display_text: str
     text_only: str
     char_count: int
@@ -52,6 +53,7 @@ class QQChatService:
     def _row_to_message(self, row: tuple) -> C2CMessage:
         msg_id, msg_time, msg_direction, peer_uin, sender_uin, msg_type, msg_blob = row
         is_self = (sender_uin == self.my_uin) or (msg_direction in (1, 2))
+        is_system = msg_direction == 3
 
         parsed = QQMsgContentParser.parse_msg_blob(msg_blob)
 
@@ -69,6 +71,7 @@ class QQChatService:
             is_self=is_self,
             sender_name=sender_name,
             msg_type=msg_type,
+            is_system=is_system,
             display_text=parsed["display_text"],
             text_only=parsed["text_only"],
             char_count=parsed["raw_text_length"]
@@ -234,6 +237,9 @@ class QQChatService:
             prev_msg: Optional[C2CMessage] = None
 
             for msg in messages:
+                if msg.is_system:
+                    # 系统提示不代表任何一方的发言，不参与节奏统计
+                    continue
                 if msg.is_self:
                     my_count += 1
                     my_chars += msg.char_count
@@ -283,13 +289,13 @@ class QQChatService:
                                 all_delays_me.append(gap)
                                 if 9 <= hour < 18:
                                     daytime_delays_me.append(gap)
-                                elif 18 <= hour < 24:
+                                else:
                                     nighttime_delays_me.append(gap)
                             else:
                                 all_delays_peer.append(gap)
                                 if 9 <= hour < 18:
                                     daytime_delays_peer.append(gap)
-                                elif 18 <= hour < 24:
+                                else:
                                     nighttime_delays_peer.append(gap)
 
                 prev_msg = msg

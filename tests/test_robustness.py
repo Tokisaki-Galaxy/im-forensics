@@ -146,7 +146,7 @@ def test_wal_later_commit_wins(tmp_path, wechat_key):
     vfs.unregister()
 
 
-def test_lock_page_boundary_detection(tmp_path, wechat_key):
+def test_lock_page_boundary_detection(tmp_path, wechat_key, qqnt_key):
     """越过锁字节页时必须能被识别，connect 明确拒绝而不是返回损坏数据。
 
     页数来自库头声明：把 Page 1 的页数字段改成越过锁字节位的值即可让
@@ -177,9 +177,20 @@ def test_lock_page_boundary_detection(tmp_path, wechat_key):
         with big.connect():
             pass
 
-    # QQ 布局（1024 字节私有头）同样要报告
-    big._layout = QQNT_LAYOUT
-    assert big.boundary_error().lock_page == 262145
+    # QQ 布局（1024 字节私有头）走同样的真实加密文件链路
+    qq_plain = bytearray((tmp_path / "plain.db").read_bytes())
+    qq_plain[28:32] = QQNT_LAYOUT.lock_page.to_bytes(4, "big")
+    (tmp_path / "qq_plain.db").write_bytes(bytes(qq_plain))
+    qq_target = tmp_path / "qq.db"
+    encrypt_database(tmp_path / "qq_plain.db", qq_target, QQNT_LAYOUT, qqnt_key)
+    qq_db = DecryptedDatabase(qq_target, PageCipher(QQNT_LAYOUT, qqnt_key))
+    qq_error = qq_db.boundary_error()
+    assert isinstance(qq_error, LockBytePageExclusion)
+    assert qq_error.lock_page == 262145
+    assert "1GiB" in str(qq_error)
+    with pytest.raises(LockBytePageExclusion):
+        with qq_db.connect():
+            pass
 
 
 def test_wal_pushing_database_past_lock_page_is_detected(tmp_path, wechat_key):

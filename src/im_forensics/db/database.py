@@ -176,12 +176,6 @@ class DecryptedDatabase:
             self._path, self._layout.lock_page, status.first_blocked, reason
         )
 
-    def wal_note(self) -> str | None:
-        """WAL 未能解析时的说明，供 doctor 提示实际页数未知。"""
-        if self._wal_snapshot().ignored:
-            return "WAL 版本不符已忽略，实际页数未知"
-        return None
-
     # ------------------------------------------------------------------
     @contextlib.contextmanager
     def connect(self) -> Iterator[apsw.Connection]:

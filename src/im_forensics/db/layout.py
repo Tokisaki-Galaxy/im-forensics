@@ -62,8 +62,7 @@ class PageLayout:
     def lock_page(self) -> int:
         """SQLite 逻辑页号中的锁字节页（1 基）。
 
-        SQLite 把文件 1GiB 偏移留给锁字节，页管理器拒绝读写这一页及其后的
-        二级映射表。
+        SQLite 把文件 1GiB 偏移留给锁字节，页管理器拒绝读写这一页。
         """
         return PENDING_BYTE // self.page_size + 1
 

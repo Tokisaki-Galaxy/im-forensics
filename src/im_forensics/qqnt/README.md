@@ -74,8 +74,8 @@ im_forensics/qqnt/
    提交帧在用户态回放，因此读到的是客户端当前这一刻的数据。
 
 5. **锁字节页限制**
-   `nt_msg.db` 超过 262145 页时，私有头造成的页号偏移会让真实数据页落在
-   SQLite 保留的锁字节页上，库整体不可寻址。`connect()` 会抛
+   `nt_msg.db` 超过 1GiB（第 262145 页）时，加上私有头后整库尺寸已越过
+   SQLite 保留的锁字节位，库整体不可寻址。`connect()` 会抛
    `LockBytePageExclusion` 并说明“不代表数据损坏”，`doctor` 会在状态列标注。
    `profile_info.db` 不受影响。该库的页布局与标准 SQLite 不完全一致，按页
    读取仍在研究中。
