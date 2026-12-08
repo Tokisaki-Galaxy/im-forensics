@@ -36,6 +36,7 @@ class WalSnapshot:
     commits: int = 0
     stale_frames: int = 0
     skipped_frames: int = 0
+    ignored: bool = False
 
     @property
     def committed(self) -> bool:
@@ -79,7 +80,8 @@ def load_wal(
         if magic not in WAL_MAGIC or page_size != layout.page_size:
             return EMPTY_SNAPSHOT
         if version != WAL_VERSION:
-            return EMPTY_SNAPSHOT
+            # 版本不符时不能静默降级为主库旧数据，交给调用方标记
+            return WalSnapshot(ignored=True)
 
         total = commits = skipped = stale = 0
         pending: dict[int, bytes] = {}

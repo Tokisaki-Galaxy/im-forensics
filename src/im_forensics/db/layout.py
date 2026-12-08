@@ -58,17 +58,20 @@ class PageLayout:
         """MAC 在页内的起始偏移。"""
         return self.page_size - self.reserve_size + self.iv_size
 
+    @property
     def lock_page(self) -> int:
-        """SQLite 预留的锁字节页页号（1 基）。
+        """SQLite 逻辑页号中的锁字节页（1 基）。
 
-        SQLite 页管理器拒绝读写这一页。若数据库的页号范围覆盖它，说明
-        该库的页编号基准与当前 SQLite 不同，读取会在这一页上失败。
+        SQLite 把文件 1GiB 偏移留给锁字节，页管理器拒绝读写这一页及其后的
+        二级映射表。
         """
         return PENDING_BYTE // self.page_size + 1
 
-    def crosses_lock_page(self, page_count: int) -> bool:
-        """页号范围是否覆盖 SQLite 的锁字节页。"""
-        return page_count >= self.lock_page()
+    def blocked_from(self, page_count: int) -> int | None:
+        """物理页数是否跨过锁字节页；跨过时返回该页号，否则 ``None``。"""
+        if page_count < self.lock_page:
+            return None
+        return self.lock_page
 
 
 WECHAT_LAYOUT = PageLayout()

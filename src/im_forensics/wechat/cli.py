@@ -30,14 +30,12 @@ try:
     from im_forensics.wechat.db import WeChatStore
     from im_forensics.wechat.sns.service import SnsExportService
     from im_forensics.db import WrongKeyError
-    from im_forensics.db.layout import WECHAT_LAYOUT
 except ImportError:
     from chat.service import ChatExportService
     from common.config import WeChatConfig
     from db import WeChatStore
     from sns.service import SnsExportService
     from im_forensics.db import WrongKeyError
-    from im_forensics.db.layout import WECHAT_LAYOUT
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -192,7 +190,7 @@ def handle_doctor(args: argparse.Namespace) -> None:
     print(f"数据目录: {store.db_dir}")
     print(f"密钥指纹: {fingerprint}")
     print("-" * 78)
-    print(f"{'库':<32}{'大小':>10}{'页数':>10}{'WAL页':>10}{'陈旧帧':>8}")
+    print(f"{'库':<32}{'大小':>10}{'页数':>10}{'WAL页':>8}{'提交':>6}{'陈旧帧':>8}")
 
     total_pages = 0
     total_wal = 0
@@ -201,11 +199,15 @@ def handle_doctor(args: argparse.Namespace) -> None:
         status = store.database(relative).status()
         total_pages += status.page_count
         total_wal += status.wal_pages
-        if status.page_count >= WECHAT_LAYOUT.lock_page():
+        if status.blocked:
             boundary.append(relative)
+        note = ""
+        if status.wal_ignored:
+            note = "  WAL 版本不符已忽略"
         print(
             f"{relative:<32}{status.size_bytes / 1048576:>9.1f}M"
-            f"{status.page_count:>10}{status.wal_pages:>10}{status.wal_stale:>8}"
+            f"{status.page_count:>10}{status.wal_pages:>8}{status.wal_commits:>6}"
+            f"{status.wal_stale:>8}{note}"
         )
 
     contact_rel = "contact/contact.db"
@@ -216,12 +218,12 @@ def handle_doctor(args: argparse.Namespace) -> None:
         contacts = 0
 
     print("-" * 78)
-    print(f"库数量 {len(targets)}，总页数 {total_pages}，WAL 已提交页 {total_wal}，联系人 {contacts}")
+    print(f"库数量 {len(targets)}，总页数 {total_pages}，WAL 生效页 {total_wal}，联系人 {contacts}")
     if boundary:
         print(
-            f"[注意] {', '.join(boundary)} 跨过 SQLite 锁字节页，"
-            "涉及该页的表在当前 SQLite 构建下无法寻址，报错会是 PageAuthError 或 malformed，"
-            "并非数据损坏。"
+            f"[注意] {', '.join(boundary)} 的 WAL 已把库撑过 SQLite 锁字节页（第 262145 页），"
+            "之后的页需要二级映射表，SQLite 把该位置清零，可能读成零页或错页。"
+            "建议暂停微信、等待检查点完成后再读。"
         )
     print("提示: 所有查询都在线按页解密，不会写出任何副本文件。")
     print("=" * 78)

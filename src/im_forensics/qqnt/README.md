@@ -76,8 +76,9 @@ im_forensics/qqnt/
 5. **锁字节页限制**
    `nt_msg.db` 超过 262145 页时，私有头造成的页号偏移会让真实数据页落在
    SQLite 保留的锁字节页上，库整体不可寻址。`connect()` 会抛
-   `LockPageBoundaryError` 并说明“不代表数据损坏”，`doctor` 会在状态列标注。
-   `profile_info.db` 不受影响。
+   `LockBytePageExclusion` 并说明“不代表数据损坏”，`doctor` 会在状态列标注。
+   `profile_info.db` 不受影响。该库的页布局与标准 SQLite 不完全一致，按页
+   读取仍在研究中。
 
 ---
 

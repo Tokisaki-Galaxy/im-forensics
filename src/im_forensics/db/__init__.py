@@ -22,7 +22,7 @@ from .database import DEFAULT_CACHE_BYTES, DecryptedDatabase
 from .errors import (
     CipherError,
     DatabaseError,
-    LockPageBoundaryError,
+    LockBytePageExclusion,
     PageAuthError,
     WrongKeyError,
 )
@@ -34,7 +34,7 @@ __all__ = [
     "CipherError",
     "DatabaseError",
     "DecryptedDatabase",
-    "LockPageBoundaryError",
+    "LockBytePageExclusion",
     "PageAuthError",
     "PageCipher",
     "PageLayout",

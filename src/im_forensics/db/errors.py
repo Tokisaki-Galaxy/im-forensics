@@ -28,15 +28,26 @@ class PageAuthError(CipherError):
         self.page_number = page_number
 
 
-class LockPageBoundaryError(DatabaseError):
-    """数据库页号范围覆盖 SQLite 锁字节页，无法用标准 SQLite 寻址。"""
+class LockBytePageExclusion(DatabaseError):
+    """数据范围跨过 SQLite 锁字节页，越界页无法寻址。
 
-    def __init__(self, path: object, lock_page: int, page_count: int):
+    SQLite 把文件 1GiB 偏移（4096 字节页下第 262145 页）留给锁字节，
+    页管理器拒绝对它读或写，这一页之后的内容需要二级页映射表，而 SQLite
+    把该位置的表清零。两种情况会撞上：
+
+    - 微信的 WAL 把库撑过 1GiB，越界页读出来是零页或错页。
+    - QQ NT 的 1024 字节私有头让页号整体偏移一页，库足够大时真实数据页
+      落在锁字节位上，SQLite 在它之前就判定为损坏。
+
+    两种情况下锁字节页之前的页都能正常读取，之后的页不可用。
+    """
+
+    def __init__(self, path: object, lock_page: int, first_blocked: int, reason: str):
         super().__init__(
-            f"{path} 共 {page_count} 页，跨过了 SQLite 保留的锁字节页 {lock_page}，"
-            "该页在当前 SQLite 构建下不可寻址。这是客户端私有头造成的页编号偏移，"
-            "不代表数据损坏。"
+            f"{path}：{reason}。SQLite 保留的锁字节页是第 {lock_page} 页，"
+            f"第 {first_blocked} 页起无法寻址；之前的页仍可正常读取，"
+            "这不代表数据损坏。"
         )
         self.path = path
         self.lock_page = lock_page
-        self.page_count = page_count
+        self.first_blocked = first_blocked

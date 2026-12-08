@@ -23,15 +23,15 @@ def test_qqnt_layout_defaults():
 
 def test_lock_page_follows_sqlite_pending_byte():
     assert PENDING_BYTE == 0x40000000
-    assert WECHAT_LAYOUT.lock_page() == 262145
-    assert QQNT_LAYOUT.lock_page() == 262145
+    assert WECHAT_LAYOUT.lock_page == 262145
+    assert QQNT_LAYOUT.lock_page == 262145
+    assert PageLayout(page_size=1024).lock_page == 1048577
 
 
-def test_crosses_lock_page_boundary():
-    assert not WECHAT_LAYOUT.crosses_lock_page(262144)
-    assert WECHAT_LAYOUT.crosses_lock_page(262145)
-    # 与页大小 1 KiB 的库一致：锁字节页号随页大小变化
-    assert PageLayout(page_size=1024).lock_page() == 1048577
+def test_blocked_from_reports_boundary():
+    assert WECHAT_LAYOUT.blocked_from(262144) is None
+    assert WECHAT_LAYOUT.blocked_from(262145) == 262145
+    assert WECHAT_LAYOUT.blocked_from(400_000) == 262145
 
 
 def test_invalid_layout_rejected():

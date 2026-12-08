@@ -27,8 +27,9 @@ if str(PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(PKG_ROOT))
 
 try:
+    import apsw
+
     from im_forensics.db import DatabaseError
-    from im_forensics.db.layout import QQNT_LAYOUT
     from im_forensics.qqnt.chat.excel_writer import QQChatExporter
     from im_forensics.qqnt.chat.service import QQChatService
     from im_forensics.qqnt.common.config import MESSAGE_DB, PROFILE_DB, QQConfigManager
@@ -37,8 +38,9 @@ try:
     from im_forensics.qqnt.common.time_utils import format_duration
     from im_forensics.qqnt.db import QQStore
 except ImportError:
+    import apsw
+
     from im_forensics.db import DatabaseError
-    from im_forensics.db.layout import QQNT_LAYOUT
     from chat.excel_writer import QQChatExporter
     from chat.service import QQChatService
     from common.config import MESSAGE_DB, PROFILE_DB, QQConfigManager
@@ -78,35 +80,55 @@ def handle_doctor(args: argparse.Namespace) -> None:
     print(f"账号    : {store.uin}")
     print(f"数据目录: {store.db_dir}")
     print("-" * 72)
-    print(f"{'库':<20}{'大小':>10}{'页数':>10}{'WAL页':>8}{'陈旧帧':>8}  状态")
+    print(f"{'库':<20}{'大小':>10}{'页数':>10}{'WAL页':>8}{'提交':>6}{'陈旧帧':>8}  状态")
 
     for name in (MESSAGE_DB, PROFILE_DB):
         if not store.path(name).is_file():
             print(f"{name:<20}{'缺失':>10}  跳过")
             continue
         try:
-            status = store.database(name).status()
-        except (DatabaseError, OSError) as exc:
+            database = store.database(name)
+            status = database.status()
+        except (DatabaseError, OSError, RuntimeError) as exc:
             print(f"{name:<20}{'无法打开':>10}  {exc}")
             continue
         note = ""
-        if status.page_count >= QQNT_LAYOUT.lock_page():
-            note = f"跨过锁字节页 {QQNT_LAYOUT.lock_page()}，相关表无法寻址"
+        if status.blocked:
+            note = "不可用（跨过锁字节页）"
+        elif status.wal_ignored:
+            note = "WAL 版本不符已忽略"
         print(
             f"{name:<20}{status.size_bytes / 1048576:>9.1f}M"
-            f"{status.page_count:>10}{status.wal_pages:>8}{status.wal_stale:>8}  {note}"
+            f"{status.page_count:>10}{status.wal_pages:>8}{status.wal_commits:>6}"
+            f"{status.wal_stale:>8}  {note}"
         )
     print("-" * 72)
 
+    note = ""
+    boundary = None
+    if store.path(MESSAGE_DB).is_file():
+        try:
+            boundary = store.database(MESSAGE_DB).boundary_error()
+        except (DatabaseError, OSError, RuntimeError):
+            boundary = None
+
     service = QQChatService(store, QQContactResolver(store), my_uin=store.uin)
     started = time.time()
-    try:
-        peers = service.get_c2c_peers()
-    except Exception as exc:
-        print(f"[警告] 私聊统计失败: {type(exc).__name__}: {exc}")
-        peers = []
-    print(f"私聊联系人: {len(peers)} 位，最近互动: {peers[0]['last_time_str'] if peers else '(无)'}")
-    print(f"统计耗时  : {time.time() - started:.2f}s (仅解密实际命中的页)")
+    if boundary is not None:
+        print("私聊联系人: 因锁字节页限制跳过（见上方说明）")
+        print("统计耗时  : 未执行")
+    elif not store.path(MESSAGE_DB).is_file():
+        print("私聊联系人: nt_msg.db 缺失，跳过")
+    else:
+        try:
+            peers = service.get_c2c_peers()
+            print(
+                f"私聊联系人: {len(peers)} 位，最近互动: "
+                f"{peers[0]['last_time_str'] if peers else '(无)'}"
+            )
+            print(f"统计耗时  : {time.time() - started:.2f}s (仅解密实际命中的页)")
+        except (DatabaseError, apsw.Error, RuntimeError) as exc:
+            print(f"私聊联系人: 统计失败 {exc}")
     print("=" * 72)
 
 

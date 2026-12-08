@@ -7,12 +7,10 @@
 - 每次 :meth:`connect` 重新读取 WAL，拿到当前已提交状态
 - 以只读 ``immutable=1`` 方式挂载自定义 VFS，不产生任何副本文件
 
-关于 SQLite 锁字节页：SQLite 把文件 1GiB 偏移处（4096 字节页下即第
-262145 页）保留给锁字节，页管理器拒绝寻址该页。QQ NT 在文件前面加了
-1024 字节私有头，页号基准随之错开一页，库自身留空的“锁页”落在
-262144。页数超过 262145 时，真实的 262145 页就在 SQLite 的保留位上。
-遇到这种情况整库不可寻址，:meth:`boundary_error` 会返回带说明的错误，
-而不是让它伪装成数据损坏。
+SQLite 把文件 1GiB 偏移（4096 字节页下第 262145 页）留给锁字节，页管理器
+拒绝读写这一页及其后的二级映射表。微信库没有私有头，页号与文件偏移对齐，
+只有 WAL 把库撑过 1GiB 时才会撞上；QQ NT 的私有头让页号整体偏移一页，库
+一旦够大就必然越过保留位。两种情况都由 :meth:`boundary_error` 明确报告。
 """
 
 from __future__ import annotations
@@ -27,7 +25,7 @@ from typing import Iterator
 import apsw
 
 from .cipher import PageCipher
-from .errors import DatabaseError, LockPageBoundaryError, WrongKeyError
+from .errors import DatabaseError, LockBytePageExclusion, WrongKeyError
 from .layout import PageLayout
 from .wal import EMPTY_SNAPSHOT, WalSnapshot, load_wal
 from .vfs import DecryptedVFS, unregister
@@ -47,6 +45,8 @@ class DatabaseStatus:
     wal_pages: int
     wal_stale: int
     wal_skipped: int
+    wal_ignored: bool
+    first_blocked: int | None
 
     @property
     def size_bytes(self) -> int:
@@ -55,6 +55,10 @@ class DatabaseStatus:
     @property
     def has_pending_wal(self) -> bool:
         return self.wal_pages > 0
+
+    @property
+    def blocked(self) -> bool:
+        return self.first_blocked is not None
 
 
 class DecryptedDatabase:
@@ -81,7 +85,11 @@ class DecryptedDatabase:
         page1 = self._read_page1()
         self._salt = page1[: self._layout.salt_size]
         header = cipher.decrypt_page(page1, 1, self._salt)
-        self._page1_page_count = struct.unpack(">I", header[28:32])[0]
+        self._header_page_count = struct.unpack(">I", header[28:32])[0]
+        physical = (
+            self._path.stat().st_size - self._layout.header_size
+        ) // self._layout.page_size
+        self._page_count = max(self._header_page_count, physical)
 
     # ------------------------------------------------------------------
     def _read_page1(self) -> bytes:
@@ -124,6 +132,11 @@ class DecryptedDatabase:
     def wal_path(self) -> Path:
         return self._path.with_name(self._path.name + "-wal")
 
+    @property
+    def page_count(self) -> int:
+        """物理页数（主库头声明与文件实际取大者）。"""
+        return self._page_count
+
     # ------------------------------------------------------------------
     def _wal_snapshot(self) -> WalSnapshot:
         if not self._enable_wal:
@@ -133,33 +146,45 @@ class DecryptedDatabase:
     def status(self) -> DatabaseStatus:
         """读取当前页数与 WAL 状态，用于体检与日志。"""
         wal = self._wal_snapshot()
+        lock_page = self._layout.lock_page
+        effective_pages = max(self._page_count, wal.page_count or 0)
+        first_blocked = lock_page if effective_pages >= lock_page else None
         return DatabaseStatus(
             path=self._path,
             page_size=self._layout.page_size,
-            page_count=wal.page_count or self._page1_page_count,
+            page_count=effective_pages,
             wal_frames=wal.total_frames,
             wal_commits=wal.commits,
             wal_pages=len(wal.pages),
             wal_stale=wal.stale_frames,
             wal_skipped=wal.skipped_frames,
+            wal_ignored=wal.ignored,
+            first_blocked=first_blocked,
         )
 
-    def boundary_error(self) -> LockPageBoundaryError | None:
-        """页号覆盖 SQLite 锁字节页时返回可读的错误对象。"""
+    def boundary_error(self) -> LockBytePageExclusion | None:
+        """数据跨过锁字节页时返回带说明的错误对象。"""
         status = self.status()
-        lock_page = self._layout.lock_page()
-        if status.page_count < lock_page:
+        if status.first_blocked is None:
             return None
-        return LockPageBoundaryError(self._path, lock_page, status.page_count)
+        if self._layout.header_size:
+            reason = (
+                f"共 {status.page_count} 页，1024 字节私有头让页号偏移一页，"
+                "真实数据落在 SQLite 锁字节位上"
+            )
+        else:
+            reason = "库已超过 1GiB，锁字节页之后需要二级页映射表，SQLite 无法寻址"
+        return LockBytePageExclusion(
+            self._path, self._layout.lock_page, status.first_blocked, reason
+        )
 
     # ------------------------------------------------------------------
     @contextlib.contextmanager
     def connect(self) -> Iterator[apsw.Connection]:
         """打开一个只读连接，退出时自动卸载 VFS。"""
-        if self._layout.header_size:
-            error = self.boundary_error()
-            if error is not None:
-                raise error
+        error = self.boundary_error()
+        if error is not None:
+            raise error
         wal = self._wal_snapshot()
         vfs = DecryptedVFS(
             self._cipher,

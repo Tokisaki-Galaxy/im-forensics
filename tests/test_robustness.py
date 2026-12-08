@@ -9,7 +9,7 @@ import apsw
 import pytest
 
 from im_forensics.db import DecryptedDatabase, PageCipher
-from im_forensics.db.errors import LockPageBoundaryError, PageAuthError
+from im_forensics.db.errors import LockBytePageExclusion, PageAuthError
 from im_forensics.db.layout import QQNT_LAYOUT, WECHAT_LAYOUT
 from im_forensics.db.vfs import DecryptedVFS
 
@@ -147,17 +147,40 @@ def test_wal_later_commit_wins(tmp_path, wechat_key):
 
 
 def test_lock_page_boundary_detection(tmp_path, wechat_key):
-    """页号跨过锁字节页时必须能被识别并给出可读提示。"""
+    """交叉锁字节页时必须能被识别，并且 connect 明确拒绝而不是返回损坏数据。"""
     database, _salt, _plain = _make_db(tmp_path, wechat_key)
     assert database.boundary_error() is None
 
-    database._page1_page_count = 262_145  # 模拟真实大库头部的页数
+    # 用主库头声明一个越过锁字节位的页数，模拟真实大库
+    database._page_count = WECHAT_LAYOUT.lock_page
     error = database.boundary_error()
-    assert isinstance(error, LockPageBoundaryError)
+    assert isinstance(error, LockBytePageExclusion)
     assert error.lock_page == 262145
     assert "不代表数据损坏" in str(error)
+    with pytest.raises(LockBytePageExclusion):
+        with database.connect():
+            pass
 
-    # QQ 布局有 1024 字节私有头，页号基准与 SQLite 不同，同样要报告
+    # QQ 布局有 1024 字节私有头，同样要报告
     database._layout = QQNT_LAYOUT
-    database._page1_page_count = 819_200
     assert database.boundary_error().lock_page == 262145
+
+
+def test_wal_pushing_database_past_lock_page_is_detected(tmp_path, wechat_key):
+    """WAL 把库撑过 1GiB 时，微信库也要报越界（不能静默读出错页）。"""
+    database, salt, _plain = _make_db(tmp_path, wechat_key)
+    assert database.boundary_error() is None
+
+    # 只写 WAL 头与一帧，让 dbsize 声明越过锁字节页
+    write_wal(
+        str(database.path) + "-wal",
+        [(2, WECHAT_LAYOUT.lock_page, bytes(WECHAT_LAYOUT.page_size))],
+        WECHAT_LAYOUT,
+        db_salt=salt,
+        secret=wechat_key,
+    )
+    status = database.status()
+    assert status.first_blocked == WECHAT_LAYOUT.lock_page
+    with pytest.raises(LockBytePageExclusion):
+        with database.connect():
+            pass
