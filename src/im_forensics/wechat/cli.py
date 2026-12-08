@@ -29,13 +29,13 @@ try:
     from im_forensics.wechat.common.config import WeChatConfig
     from im_forensics.wechat.db import WeChatStore
     from im_forensics.wechat.sns.service import SnsExportService
-    from im_forensics.db import WrongKeyError
+    from im_forensics.db import DatabaseError, WrongKeyError
 except ImportError:
     from chat.service import ChatExportService
     from common.config import WeChatConfig
     from db import WeChatStore
     from sns.service import SnsExportService
-    from im_forensics.db import WrongKeyError
+    from im_forensics.db import DatabaseError, WrongKeyError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -511,22 +511,26 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
-    if args.subcommand == "doctor":
-        handle_doctor(args)
-    elif args.subcommand in ("export", "chat"):
-        handle_export(args)
-    elif args.subcommand == "recent":
-        handle_recent(args)
-    elif args.subcommand == "search":
-        handle_search(args)
-    elif args.subcommand == "analyze":
-        handle_analyze(args)
-    elif args.subcommand == "rank":
-        handle_rank(args)
-    elif args.subcommand == "sns":
-        handle_sns(args)
-    elif args.subcommand == "media":
-        handle_media(args)
+    handlers = {
+        "doctor": handle_doctor,
+        "export": handle_export,
+        "chat": handle_export,
+        "recent": handle_recent,
+        "search": handle_search,
+        "analyze": handle_analyze,
+        "rank": handle_rank,
+        "sns": handle_sns,
+        "media": handle_media,
+    }
+    handler = handlers.get(args.subcommand)
+    if handler is None:
+        parser.print_help()
+        return
+    try:
+        handler(args)
+    except DatabaseError as exc:
+        print(f"[错误] {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

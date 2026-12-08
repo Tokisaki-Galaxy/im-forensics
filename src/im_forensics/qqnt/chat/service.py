@@ -205,7 +205,7 @@ class QQChatService:
             contact = self.contact_resolver.get_by_uin(peer_uin)
             display_name = contact.display_name if contact else str(peer_uin)
 
-            total_count = len(messages)
+            total_count = sum(1 for msg in messages if not msg.is_system)
             my_count = 0
             peer_count = 0
             my_chars = 0

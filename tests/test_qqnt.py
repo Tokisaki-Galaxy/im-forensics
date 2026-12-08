@@ -40,8 +40,10 @@ def qq_text_blob(text: str) -> bytes:
     return _field(40800, 2, element)
 
 
-@pytest.fixture
-def qq_live(tmp_path, qqnt_key, config_file):
+def _build_qq_db(tmp_path, qqnt_key, config_file, rows):
+    """按 (方向, 发送者, 时间戳, 文本) 造一套加密的 QQ 库并写配置。"""
+    import sqlite3
+
     nt_db = tmp_path / "Tencent Files" / str(MY_UIN) / "nt_qq" / "nt_db"
     nt_db.mkdir(parents=True)
 
@@ -63,27 +65,11 @@ def qq_live(tmp_path, qqnt_key, config_file):
             '"40013" INTEGER, "40030" INTEGER, "40033" INTEGER, "40011" INTEGER, "40800" BLOB)',
         ],
     )
-    rows = [
-        (0, PEER_UIN, "早上好"),
-        (1, MY_UIN, "起床了"),
-        (0, PEER_UIN, "今天很热"),
-        (0, PEER_UIN, "晚上再说"),
-    ]
-    import sqlite3
-
     conn = sqlite3.connect(str(msg_plain))
-    for index, (direction, sender, text) in enumerate(rows, start=1):
+    for index, (direction, sender, when, text) in enumerate(rows, start=1):
         conn.execute(
             'INSERT INTO c2c_msg_table VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (
-                index,
-                BASE_TIME + index * 300,
-                direction,
-                PEER_UIN,
-                sender,
-                1,
-                qq_text_blob(text),
-            ),
+            (index, when, direction, PEER_UIN, sender, 1, qq_text_blob(text)),
         )
     conn.commit()
     conn.close()
@@ -110,11 +96,23 @@ def qq_live(tmp_path, qqnt_key, config_file):
     return nt_db
 
 
+@pytest.fixture
+def qq_live(tmp_path, qqnt_key, config_file):
+    rows = [
+        (0, PEER_UIN, BASE_TIME + 300, "早上好"),
+        (1, MY_UIN, BASE_TIME + 600, "起床了"),
+        (0, PEER_UIN, BASE_TIME + 900, "今天很热"),
+        (0, PEER_UIN, BASE_TIME + 1200, "晚上再说"),
+        (3, PEER_UIN, BASE_TIME + 1500, "对方撤回了一条消息"),
+    ]
+    return _build_qq_db(tmp_path, qqnt_key, config_file, rows)
+
+
 def test_store_reads_live_database(qq_live):
     store = QQStore.from_config()
     assert store.uin == MY_UIN
     with store.connect_messages() as conn:
-        assert conn.execute("SELECT count(*) FROM c2c_msg_table").fetchone()[0] == 4
+        assert conn.execute("SELECT count(*) FROM c2c_msg_table").fetchone()[0] == 5
 
 
 def test_contact_resolver(qq_live):
@@ -133,7 +131,7 @@ def test_chat_service(qq_live):
     service = QQChatService(store, QQContactResolver(store))
     peers = service.get_c2c_peers()
     assert peers[0]["peer_uin"] == PEER_UIN
-    assert peers[0]["message_count"] == 4
+    assert peers[0]["message_count"] == 5
 
     recent = service.get_recent(PEER_UIN, limit=10)
     assert [message.display_text for message in recent] == [
@@ -141,10 +139,13 @@ def test_chat_service(qq_live):
         "起床了",
         "今天很热",
         "晚上再说",
+        "对方撤回了一条消息",
     ]
-    assert [message.is_self for message in recent] == [False, True, False, False]
+    assert [message.is_self for message in recent] == [False, True, False, False, False]
+    assert [message.is_system for message in recent] == [False, False, False, False, True]
 
     report = service.analyze_relationship(PEER_UIN)
+    # 系统消息不计入发言量
     assert report["volume_metrics"]["total_messages"] == 4
     assert report["volume_metrics"]["my_messages"] == 1
 
@@ -192,3 +193,29 @@ def test_analyze_relationship_aggregates_every_message(qq_live):
     latency = report["latency_metrics"]
     assert latency["me"]["median_delay_sec"] == 300
     assert latency["peer"]["median_delay_sec"] > 0
+
+
+def test_nighttime_latency_includes_small_hours(tmp_path, qqnt_key, config_file):
+    """凌晨 0-9 点的回复延迟要计入夜间桶，不能整段丢弃。"""
+    import datetime
+
+    from im_forensics.qqnt.common.contact_resolver import QQContactResolver
+
+    three_am = int(
+        datetime.datetime.now().replace(hour=3, minute=0, second=0, microsecond=0).timestamp()
+    )
+    rows = [
+        (0, PEER_UIN, three_am + 120, "第1条"),
+        (1, MY_UIN, three_am + 240, "第2条"),
+        (0, PEER_UIN, three_am + 360, "第3条"),
+    ]
+    _build_qq_db(tmp_path, qqnt_key, config_file, rows)
+
+    store = QQStore.from_config()
+    service = QQChatService(store, QQContactResolver(store))
+    latency = service.analyze_relationship(PEER_UIN)["latency_metrics"]
+
+    assert latency["me"]["nighttime_median_delay_sec"] == 120
+    assert latency["peer"]["nighttime_median_delay_sec"] == 120
+    assert latency["me"]["daytime_median_delay_sec"] == 0
+    assert latency["peer"]["daytime_median_delay_sec"] == 0

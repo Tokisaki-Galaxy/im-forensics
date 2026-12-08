@@ -448,10 +448,14 @@ def main() -> None:
     }
 
     handler = handlers.get(args.subcommand)
-    if handler:
-        handler(args)
-    else:
+    if handler is None:
         parser.print_help()
+        return
+    try:
+        handler(args)
+    except DatabaseError as exc:
+        print(f"[错误] {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
