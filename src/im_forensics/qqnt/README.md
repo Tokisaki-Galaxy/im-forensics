@@ -81,9 +81,11 @@ im_forensics/qqnt/
 5. **锁字节页限制**
    `nt_msg.db` 超过 1GiB（第 262145 页）后会包含 SQLite 的锁字节页。SQLite
    核心永远不读写这一页，库的其余部分照常可读，连接也不会被拒绝。实测 3.2GB
-   的库能读出 3 万条私聊与 112 位联系人，只有 b-tree 恰好引用到该页的查询
-   才会报 `database disk image is malformed`。`doctor` 会在状态列提示这一
-   风险，遇到具体查询报损坏时换个过滤条件通常能避开。
+   的库能读出 3 万条私聊与 112 位联系人，33 张表的全表扫描全部成功。
+
+   受影响的是需要全库遍历的操作：`PRAGMA integrity_check` 会报 b-tree 重复
+   引用，`dbstat` 报 `database disk image is malformed`。日常的按联系人过滤、
+   排序与关键词检索不受影响。`doctor` 会在状态列提示这一风险。
 
 ---
 

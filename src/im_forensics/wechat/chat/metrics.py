@@ -66,14 +66,14 @@ def calculate_chat_metrics(
 
         sender = m["sender_wxid"]
         content = m.get("content") or ""
-        
+
         # 针对字数统计做清洗，剥离长 XML / 引用卡片等非用户手打文字
         clean_text = content
         if " (引用 " in clean_text:
             clean_text = clean_text.split(" (引用 ")[0]
         if clean_text.startswith("<?xml") or clean_text.startswith("<msg"):
             clean_text = ""
-        
+
         char_len = len(clean_text)
 
         is_user = (sender == user_wxid)

@@ -10,7 +10,7 @@ import pytest
 
 from im_forensics.db import DecryptedDatabase, PageCipher
 from im_forensics.db.errors import PageAuthError
-from im_forensics.db.layout import QQNT_LAYOUT, WECHAT_LAYOUT
+from im_forensics.db.layout import QQNT_LAYOUT, WECHAT_LAYOUT, PageLayout
 from im_forensics.db.vfs import DecryptedVFS
 
 from helpers import build_sqlite, encrypt_database, read_database_pages, write_wal
@@ -146,61 +146,84 @@ def test_wal_later_commit_wins(tmp_path, wechat_key):
     vfs.unregister()
 
 
-def _extend_past_lock_page(path, layout):
-    """把库文件扩到包含锁字节页。NTFS 延迟分配，不会真占 1GiB 磁盘。"""
+def _lock_page_db(tmp_path, secret, layout):
+    """造一个包含锁字节页的小库。
+
+    真实库要到 1GiB 才会碰上锁字节页，测试里把 ``pending_byte`` 调小，
+    几 KB 就能覆盖同一条判定，不必写一个真占 1GiB 的文件。
+    """
+    plain = build_sqlite(
+        tmp_path / "plain.db",
+        ["CREATE TABLE demo(id INTEGER PRIMARY KEY, body TEXT)"]
+        + [f"INSERT INTO demo(body) VALUES ('row-{i}')" for i in range(200)],
+    )
+    target = tmp_path / "big.db"
+    encrypt_database(plain, target, layout, secret)
     want = layout.page_size * (layout.lock_page + 2)
-    with open(path, "ab") as handle:
+    with open(target, "ab") as handle:
         handle.truncate(want)
-    return want
+    return target
 
 
-def test_database_containing_lock_page_stays_readable(tmp_path, wechat_key, qqnt_key):
+def test_database_containing_lock_page_stays_readable(tmp_path, wechat_key):
     """库包含锁字节页时不能整体拒绝：其余页照常可读，只给出风险提示。
 
-    SQLite 核心永远不读写锁字节页，库长大到包含它之后，只有真正引用到该页
-    的查询才会报损坏。整体判死会误杀所有超过 1GiB 的库。
+    SQLite 核心永远不读写锁字节页，库长大到包含它之后，普通表扫描仍然
+    正常，受影响的只有需要全库遍历的操作。整体判死会误杀所有超过 1GiB 的库。
     """
-    database, _salt, _plain = _make_db(tmp_path, wechat_key)
-    assert database.lock_page_warning() is None
-    assert database.page_count < WECHAT_LAYOUT.lock_page
+    layout = PageLayout(pending_byte=PageLayout().page_size * 6)
+    target = _lock_page_db(tmp_path, wechat_key, layout)
+    big = DecryptedDatabase(target, PageCipher(layout, wechat_key))
 
-    _extend_past_lock_page(database.path, WECHAT_LAYOUT)
-    big = DecryptedDatabase(database.path, PageCipher(WECHAT_LAYOUT, wechat_key))
-    assert big.page_count > WECHAT_LAYOUT.lock_page
-
+    assert big.page_count > layout.lock_page
     warning = big.lock_page_warning()
     assert warning is not None
-    assert str(WECHAT_LAYOUT.lock_page) in warning
-    assert big.status().first_blocked == WECHAT_LAYOUT.lock_page
+    assert str(layout.lock_page) in warning
+    assert big.status().first_blocked == layout.lock_page
 
     # 关键：连接必须成功，且能读出实际数据
     with big.connect() as conn:
         assert conn.execute("SELECT count(*) FROM demo").fetchone()[0] == 200
 
-    # QQ 布局（1024 字节私有头）走同样的真实加密文件链路
-    qq_target = tmp_path / "qq.db"
-    encrypt_database(tmp_path / "plain.db", qq_target, QQNT_LAYOUT, qqnt_key)
-    _extend_past_lock_page(qq_target, QQNT_LAYOUT)
-    qq_db = DecryptedDatabase(qq_target, PageCipher(QQNT_LAYOUT, qqnt_key))
-    assert qq_db.lock_page_warning() is not None
-    with qq_db.connect() as conn:
+
+def test_qqnt_layout_containing_lock_page_stays_readable(tmp_path, qqnt_key):
+    """QQ 的 1024 字节私有头不影响锁字节页判定，同样不能整体拒绝。"""
+    layout = PageLayout(
+        header_size=1024,
+        reserve_size=48,
+        mac_size=20,
+        mac_algorithm="sha1",
+        kdf_iterations=0,
+        raw_key=True,
+        pending_byte=PageLayout().page_size * 6,
+    )
+    target = _lock_page_db(tmp_path, qqnt_key, layout)
+    db = DecryptedDatabase(target, PageCipher(layout, qqnt_key))
+
+    assert db.lock_page_warning() is not None
+    assert db.status().first_blocked == layout.lock_page
+    with db.connect() as conn:
         assert conn.execute("SELECT count(*) FROM demo").fetchone()[0] == 200
 
 
 def test_wal_pushing_database_past_lock_page_still_readable(tmp_path, wechat_key):
-    """WAL 把库撑过 1GiB 时同样只提示，不拒绝连接。"""
+    """WAL 把库撑过锁字节页时同样只提示，不拒绝连接。"""
+    # 边界放在主库页数之外，WAL 才会把它撑过去
+    layout = PageLayout(pending_byte=PageLayout().page_size * 40)
     database, salt, _plain = _make_db(tmp_path, wechat_key)
+    database = DecryptedDatabase(database.path, PageCipher(layout, wechat_key))
+    assert database.page_count < layout.lock_page
     assert database.lock_page_warning() is None
 
     write_wal(
         str(database.path) + "-wal",
-        [(2, WECHAT_LAYOUT.lock_page, bytes(WECHAT_LAYOUT.page_size))],
-        WECHAT_LAYOUT,
+        [(2, layout.lock_page, bytes(layout.page_size))],
+        layout,
         db_salt=salt,
         secret=wechat_key,
     )
     status = database.status()
-    assert status.first_blocked == WECHAT_LAYOUT.lock_page
+    assert status.first_blocked == layout.lock_page
     assert database.lock_page_warning() is not None
     # 不阻断连接：能打开并读到 schema，说明没被整体判死
     with database.connect() as conn:

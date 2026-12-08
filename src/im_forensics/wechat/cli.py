@@ -226,8 +226,9 @@ def handle_doctor(args: argparse.Namespace) -> None:
         f"WAL 生效页 {total_wal}，联系人 {contacts}"
     )
     if boundary:
+        lock_page = store.database(boundary[0]).layout.lock_page
         print(
-            f"[注意] {', '.join(boundary)} 含 SQLite 锁字节页（第 262145 页），"
+            f"[注意] {', '.join(boundary)} 含 SQLite 锁字节页（第 {lock_page} 页），"
             "SQLite 不读写该页，引用到它的查询会报损坏，其余数据照常可读。"
         )
     print("提示: 所有查询都在线按页解密，不会写出任何副本文件。")
@@ -416,7 +417,7 @@ def handle_analyze(args: argparse.Namespace) -> None:
     print("【节奏与响应延迟 (Latency & Rhythm)】")
     print(f"  • 全天响应延迟中位数: 我 {lat_all['user']}s, 对方 {lat_all['target']}s")
     print(f"  • 日间工作时段 (09-18h): 我 {lat_day['user']}s, 对方 {lat_day['target']}s")
-    print(f"  • 夜间空闲时段 (18-24h): 我 {lat_night['user']}s, 对方 {lat_night['target']}s")
+    print(f"  • 夜间空闲时段 (18-09h): 我 {lat_night['user']}s, 对方 {lat_night['target']}s")
     print(
         f"  • >30min 静默后追发次数: 我 {bursts['user']} 次, 对方 {bursts['target']} 次 "
         f"(追发比 {bursts['ratio_user_to_target']:.1f} : 1)"
