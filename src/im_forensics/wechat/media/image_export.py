@@ -21,17 +21,19 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import apsw
+
 from ..common.contact_resolver import ContactResolver
-from ..common.db_locator import locate_wechat_db_dir
 from ..common.time_utils import DEFAULT_TZ, parse_date_boundary
 from ..crypto.wcdb_decompress import decompress_wcdb_content
+from ..db import WeChatStore
+from ...db import DatabaseError
 from .dat_image import DatImageKey, decrypt_dat, extract_wxgf_hevc, resolve_image_key
 
 IMAGE_MSG_TYPE = 3
@@ -73,10 +75,13 @@ class ImageExportService:
         account_wxid: str | None = None,
         ffmpeg_path: str | None = None,
         tz=DEFAULT_TZ,
+        key: str | bytes | None = None,
+        store: WeChatStore | None = None,
     ) -> None:
-        self.db_dir = locate_wechat_db_dir(db_dir)
+        self.store = store or WeChatStore.from_config(db_dir=db_dir, key=key)
+        self.db_dir = self.store.db_dir
         self.tz = tz
-        self.contact_resolver = ContactResolver(self.db_dir)
+        self.contact_resolver = ContactResolver(self.store)
         self.attach_root = Path(attach_root) if attach_root else self._guess_attach_root()
         self.account_wxid = account_wxid or self._guess_account_wxid()
         self.ffmpeg_path = ffmpeg_path or os.environ.get("IM_FORENSICS_FFMPEG") or shutil.which("ffmpeg")
@@ -103,20 +108,12 @@ class ImageExportService:
             return name.rsplit("_", 1)[0]
         return name or None
 
-
     # ------------------------------------------------------------------ 数据
-    def _open_resource_db(self) -> sqlite3.Connection | None:
-        p = self.db_dir / "message" / "message_resource.db"
-        if not p.exists():
-            return None
-        return sqlite3.connect(f"file:{p}?mode=ro", uri=True)
-
     def _load_local_md5_map(self, wxid: str) -> dict[int, list[str]]:
         """message_local_id -> 本地文件 md5 列表（来自 message_resource）"""
-        conn = self._open_resource_db()
-        if conn is None:
+        if not (self.db_dir / "message" / "message_resource.db").is_file():
             return {}
-        try:
+        with self.store.connect("message/message_resource.db") as conn:
             row = conn.execute("SELECT rowid FROM ChatName2Id WHERE user_name=?", (wxid,)).fetchone()
             if not row:
                 return {}
@@ -132,29 +129,28 @@ class ImageExportService:
                 if md5s:
                     result.setdefault(local_id, []).extend(md5s)
             return result
-        finally:
-            conn.close()
 
     def _iter_image_rows(self, wxid: str, start_ts: int, end_ts: int):
         table = f"Msg_{hashlib.md5(wxid.encode('utf-8')).hexdigest()}"
-        for db_file in sorted((self.db_dir / "message").glob("message_*.db")):
+        shards = [p.relative_to(self.db_dir).as_posix() for p in self.store.message_shards()]
+        self.store.warm(shards)
+        for relative in shards:
             try:
-                conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
-                cur = conn.cursor()
-                if not cur.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-                ).fetchone():
-                    conn.close()
-                    continue
-                for row in cur.execute(
-                    f'SELECT local_id, create_time, message_content FROM "{table}" '
-                    "WHERE local_type=? AND create_time BETWEEN ? AND ? ORDER BY create_time",
-                    (IMAGE_MSG_TYPE, start_ts, end_ts),
-                ):
-                    yield row
-                conn.close()
-            except sqlite3.DatabaseError:
+                with self.store.connect(relative) as conn:
+                    cur = conn.cursor()
+                    if not cur.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                    ).fetchone():
+                        continue
+                    rows = cur.execute(
+                        f'SELECT local_id, create_time, message_content FROM "{table}" '
+                        "WHERE local_type=? AND create_time BETWEEN ? AND ? ORDER BY create_time",
+                        (IMAGE_MSG_TYPE, start_ts, end_ts),
+                    ).fetchall()
+            except (apsw.Error, DatabaseError):
                 continue
+            for row in rows:
+                yield row
 
     @staticmethod
     def _parse_img_xml(raw: str) -> dict:

@@ -7,14 +7,13 @@
 from __future__ import annotations
 
 import datetime
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..common.contact_resolver import ContactProfile, ContactResolver
-from ..common.db_locator import locate_wechat_db_dir
 from ..common.time_utils import DEFAULT_TZ, parse_date_boundary
+from ..db import WeChatStore
 from .html_renderer import render_sns_html
 from .media_fetcher import download_and_decrypt_sns_media
 from .parser import parse_sns_item
@@ -32,11 +31,18 @@ class SnsExportResult:
 class SnsExportService:
     """微信朋友圈数据提取与离线网页渲染流水线"""
 
-    def __init__(self, db_dir: Path | str | None = None, tz: ZoneInfo = DEFAULT_TZ):
-        self.db_dir = locate_wechat_db_dir(db_dir)
+    def __init__(
+        self,
+        db_dir: Path | str | None = None,
+        tz: ZoneInfo = DEFAULT_TZ,
+        key: str | bytes | None = None,
+        store: WeChatStore | None = None,
+    ):
+        self.store = store or WeChatStore.from_config(db_dir=db_dir, key=key)
+        self.db_dir = self.store.db_dir
         self.tz = tz
-        self.contact_resolver = ContactResolver(self.db_dir)
-        self.sns_db_path = self.db_dir / "sns" / "sns.db"
+        self.contact_resolver = ContactResolver(self.store)
+        self.sns_relpath = "sns/sns.db"
 
     def export(
         self,
@@ -57,8 +63,8 @@ class SnsExportService:
         5. 可选: 并发下载并解密 ISAAC-64 图片与视频
         6. 渲染高保真响应式离线 HTML 网页
         """
-        if not self.sns_db_path.exists():
-            raise FileNotFoundError(f"未找到朋友圈数据库: {self.sns_db_path}")
+        if not (self.db_dir / self.sns_relpath).is_file():
+            raise FileNotFoundError(f"未找到朋友圈数据库: {self.db_dir / self.sns_relpath}")
 
         # 1. 查找目标联系人
         target_info = None
@@ -91,9 +97,8 @@ class SnsExportService:
             end_ts = int(end_dt.timestamp())
 
         # 3. 读取 SnsTimeLine 数据库
-        conn = sqlite3.connect(f"file:{self.sns_db_path}?mode=ro", uri=True)
-        cur = conn.cursor()
-        try:
+        with self.store.connect(self.sns_relpath) as conn:
+            cur = conn.cursor()
             if target_info:
                 cur.execute(
                     "SELECT tid, content FROM SnsTimeLine WHERE user_name = ? ORDER BY tid DESC",
@@ -103,8 +108,6 @@ class SnsExportService:
                 cur.execute("SELECT tid, content FROM SnsTimeLine ORDER BY tid DESC")
 
             rows = cur.fetchall()
-        finally:
-            conn.close()
 
         items = []
         for tid, content in rows:
@@ -117,7 +120,7 @@ class SnsExportService:
         print(f"提取到符合条件的朋友圈动态: {len(items)} 条")
 
         # 4. 确定输出路径
-        out_path = Path(output_dir).resolve() if output_dir else self.db_dir.parent
+        out_path = Path(output_dir).resolve() if output_dir else Path.cwd() / "exports"
         out_path.mkdir(parents=True, exist_ok=True)
 
         if output_name:

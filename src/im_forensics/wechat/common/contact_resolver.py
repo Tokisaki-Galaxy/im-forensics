@@ -8,9 +8,9 @@
 from __future__ import annotations
 
 import base64
-import sqlite3
 from dataclasses import dataclass
-from pathlib import Path
+
+from ..db import WeChatStore
 
 
 @dataclass
@@ -54,11 +54,9 @@ class ContactProfile:
 class ContactResolver:
     """联系人档案与头像解析管理服务"""
 
-    def __init__(self, db_dir: Path | str):
-        self.db_dir = Path(db_dir).resolve()
-        self.contact_db_path = self.db_dir / "contact" / "contact.db"
-        self.head_db_path = self.db_dir / "head_image" / "head_image.db"
-
+    def __init__(self, store: WeChatStore):
+        self.store = store
+        self.db_dir = store.db_dir
         self._contacts_by_username: dict[str, ContactProfile] = {}
         self._avatars_by_username: dict[str, str] = {}
         self._loaded = False
@@ -74,28 +72,24 @@ class ContactResolver:
 
     def _load_avatars(self) -> None:
         """从 head_image.db 提取联系人头像并转为 Base64"""
-        if not self.head_db_path.exists():
+        if not (self.db_dir / "head_image" / "head_image.db").is_file():
             return
 
-        conn = sqlite3.connect(f"file:{self.head_db_path}?mode=ro", uri=True)
-        cur = conn.cursor()
-        try:
+        with self.store.connect("head_image/head_image.db") as conn:
+            cur = conn.cursor()
             cur.execute("SELECT username, image_buffer FROM head_image WHERE image_buffer IS NOT NULL")
             for u, buf in cur.fetchall():
                 if u and buf and len(buf) > 0:
                     b64 = base64.b64encode(buf).decode("ascii")
                     self._avatars_by_username[u.strip()] = f"data:image/jpeg;base64,{b64}"
-        finally:
-            conn.close()
 
     def _load_contacts(self) -> None:
         """从 contact.db 加载联系人档案"""
-        if not self.contact_db_path.exists():
+        if not (self.db_dir / "contact" / "contact.db").is_file():
             return
 
-        conn = sqlite3.connect(f"file:{self.contact_db_path}?mode=ro", uri=True)
-        cur = conn.cursor()
-        try:
+        with self.store.connect("contact/contact.db") as conn:
+            cur = conn.cursor()
             cur.execute("SELECT username, remark, nick_name, alias FROM contact")
             for u, r, n, a in cur.fetchall():
                 u_str = (u or "").strip()
@@ -114,8 +108,6 @@ class ContactResolver:
                     avatar_base64=avatar,
                 )
                 self._contacts_by_username[u_str] = profile
-        finally:
-            conn.close()
 
     def get_contact_map(self) -> dict[str, ContactProfile]:
         """获取所有以 username 为 key 的联系人映射字典"""
