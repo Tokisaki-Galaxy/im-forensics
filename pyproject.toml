@@ -11,6 +11,7 @@ authors = [{ name = "tokisaki" }]
 license = { text = "MIT" }
 requires-python = ">=3.9"
 dependencies = [
+    "apsw>=3.42.0",
     "zstandard>=0.22.0",
     "openpyxl>=3.1.0",
     "cryptography>=41.0.0",
@@ -22,9 +23,6 @@ dev = [
     "black",
     "flake8",
 ]
-frida = [
-    "frida>=16.0.0",
-]
 
 [project.scripts]
 wechat-cli = "im_forensics.wechat.cli:main"
@@ -32,3 +30,7 @@ qqnt-cli = "im_forensics.qqnt.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

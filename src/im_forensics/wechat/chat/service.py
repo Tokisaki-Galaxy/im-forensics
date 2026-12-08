@@ -8,23 +8,23 @@
 from __future__ import annotations
 
 import datetime
-import glob
 import hashlib
-import sqlite3
+import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
+import apsw
+
 from ..common.contact_resolver import ContactProfile, ContactResolver
-from ..common.db_locator import locate_wechat_db_dir
 from ..common.time_utils import DEFAULT_TZ, format_timestamp, parse_date_boundary
 from ..crypto.wcdb_decompress import decompress_wcdb_content
+from ..db import WeChatStore
+from ...db import DatabaseError
 from .excel_writer import write_chat_excel
-from .preprocessor import (
-    process_records_to_compact_csv,
-    process_xlsx_to_compact_csv,
-)
+from .preprocessor import process_records_to_compact_csv
 
 # 微信核心消息类型映射
 TYPE_MAP = {
@@ -113,10 +113,17 @@ class ChatExportResult:
 class ChatExportService:
     """微信聊天记录导出与数据查询服务流水线"""
 
-    def __init__(self, db_dir: Path | str | None = None, tz: ZoneInfo = DEFAULT_TZ):
-        self.db_dir = locate_wechat_db_dir(db_dir)
+    def __init__(
+        self,
+        db_dir: Path | str | None = None,
+        tz: ZoneInfo = DEFAULT_TZ,
+        key: str | bytes | None = None,
+        store: WeChatStore | None = None,
+    ):
+        self.store = store or WeChatStore.from_config(db_dir=db_dir, key=key)
+        self.db_dir = self.store.db_dir
         self.tz = tz
-        self.contact_resolver = ContactResolver(self.db_dir)
+        self.contact_resolver = ContactResolver(self.store)
 
     def fetch_messages(
         self,
@@ -151,74 +158,75 @@ class ChatExportService:
         end_ts = int(end_dt.timestamp())
 
         table_name = f"Msg_{hashlib.md5(target_wxid.encode('utf-8')).hexdigest()}"
-        msg_dbs = sorted(glob.glob(str(self.db_dir / "message" / "message_*.db")))
+        msg_dbs = self.store.message_shards()
         if not msg_dbs:
-            single_msg = self.db_dir / "message" / "message.db"
-            if single_msg.exists():
-                msg_dbs = [str(single_msg)]
+            raise DatabaseError(
+                f"{self.db_dir / 'message'} 下没有任何 message_N.db 分卷，"
+                "微信 4.x 的在线库应当包含这些分卷"
+            )
+        shard_relatives = [p.relative_to(self.db_dir).as_posix() for p in msg_dbs]
+        self.store.warm(shard_relatives)
 
         all_records = []
         name_map = self.contact_resolver.get_contact_map()
 
-        for db_file in msg_dbs:
+        for relative in shard_relatives:
             try:
-                conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
-                cur = conn.cursor()
-                cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
-                if not cur.fetchone():
-                    conn.close()
-                    continue
+                with self.store.connect(relative) as conn:
+                    cur = conn.cursor()
+                    cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
+                    if not cur.fetchone():
+                        continue
 
-                id_to_sender = {}
-                cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id'")
-                if cur.fetchone():
-                    cur.execute("SELECT rowid, user_name FROM Name2Id")
-                    for r_id, u_name in cur.fetchall():
-                        id_to_sender[r_id] = u_name
+                    id_to_sender = {}
+                    cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id'")
+                    if cur.fetchone():
+                        cur.execute("SELECT rowid, user_name FROM Name2Id")
+                        for r_id, u_name in cur.fetchall():
+                            id_to_sender[r_id] = u_name
 
-                query = f"""
-                    SELECT local_id, server_id, local_type, real_sender_id, create_time, message_content
-                    FROM {table_name}
-                    WHERE create_time >= ? AND create_time <= ?
-                """
-                cur.execute(query, (start_ts, end_ts))
-                rows = cur.fetchall()
+                    query = f"""
+                        SELECT local_id, server_id, local_type, real_sender_id, create_time, message_content
+                        FROM {table_name}
+                        WHERE create_time >= ? AND create_time <= ?
+                    """
+                    cur.execute(query, (start_ts, end_ts))
+                    rows = cur.fetchall()
 
-                for loc_id, srv_id, m_type, sender_id, c_time, m_content in rows:
-                    content_str = decompress_wcdb_content(m_content)
-                    sender_wxid = id_to_sender.get(sender_id, "")
-                    if not sender_wxid:
-                        sender_wxid = target_wxid
+                    for loc_id, srv_id, m_type, sender_id, c_time, m_content in rows:
+                        content_str = decompress_wcdb_content(m_content)
+                        sender_wxid = id_to_sender.get(sender_id, "")
+                        if not sender_wxid:
+                            sender_wxid = target_wxid
 
-                    if sender_wxid == target_wxid:
-                        sender_disp = disp_name
-                    else:
-                        sender_profile = name_map.get(sender_wxid)
-                        sender_disp = sender_profile.display_name if sender_profile else sender_wxid
+                        if sender_wxid == target_wxid:
+                            sender_disp = disp_name
+                        else:
+                            sender_profile = name_map.get(sender_wxid)
+                            sender_disp = sender_profile.display_name if sender_profile else sender_wxid
 
-                    type_label, parsed_content = _parse_xml_message(content_str, m_type)
-                    dt, full_time, date_str, time_str, weekday_str = format_timestamp(c_time, tz=self.tz)
+                        type_label, parsed_content = _parse_xml_message(content_str, m_type)
+                        dt, full_time, date_str, time_str, weekday_str = format_timestamp(c_time, tz=self.tz)
 
-                    all_records.append({
-                        "local_id": loc_id,
-                        "server_id": srv_id,
-                        "timestamp": c_time,
-                        "datetime": dt,
-                        "time_str": full_time,
-                        "date_str": date_str,
-                        "moment_str": time_str,
-                        "weekday_str": weekday_str,
-                        "sender_wxid": sender_wxid,
-                        "sender_name": sender_disp,
-                        "is_sender": sender_wxid != target_wxid,
-                        "type": m_type,
-                        "type_label": type_label,
-                        "content": parsed_content,
-                        "raw_length": len(parsed_content),
-                    })
-                conn.close()
-            except sqlite3.DatabaseError as e:
-                print(f"[警告] 数据库文件损坏或读取异常，已跳过: {db_file} (错误: {e})", file=sys.stderr)
+                        all_records.append({
+                            "local_id": loc_id,
+                            "server_id": srv_id,
+                            "timestamp": c_time,
+                            "datetime": dt,
+                            "time_str": full_time,
+                            "date_str": date_str,
+                            "moment_str": time_str,
+                            "weekday_str": weekday_str,
+                            "sender_wxid": sender_wxid,
+                            "sender_name": sender_disp,
+                            "is_sender": sender_wxid != target_wxid,
+                            "type": m_type,
+                            "type_label": type_label,
+                            "content": parsed_content,
+                            "raw_length": len(parsed_content),
+                        })
+            except (apsw.Error, DatabaseError) as e:
+                print(f"[警告] 数据库文件读取异常，已跳过: {relative} (错误: {e})", file=sys.stderr)
                 continue
 
         # 排序
@@ -317,36 +325,30 @@ class ChatExportService:
         contact_map = self.contact_resolver.get_contact_map()
         results = []
 
-        msg_dbs = sorted(glob.glob(str(self.db_dir / "message" / "message_*.db")))
-        if not msg_dbs:
-            single_msg = self.db_dir / "message" / "message.db"
-            if single_msg.exists():
-                msg_dbs = [str(single_msg)]
+        shard_relatives = [
+            p.relative_to(self.db_dir).as_posix() for p in self.store.message_shards()
+        ]
+        self.store.warm(shard_relatives)
 
         # 1. 预先单次扫描所有分卷库中的所有 Msg_ 表总数 (毫秒级，防御损坏库或分卷)
         table_counts: dict[str, int] = {}
-        for db_path in msg_dbs:
+        for relative in shard_relatives:
             try:
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                cur = conn.cursor()
-                cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")
-                tables = [r[0] for r in cur.fetchall()]
-                for t in tables:
-                    try:
-                        cur.execute(f"SELECT count(*) FROM {t}")
-                        cnt = cur.fetchone()[0]
-                        table_counts[t] = table_counts.get(t, 0) + cnt
-                    except sqlite3.DatabaseError as e:
-                        print(f"[警告] 表读取异常，已跳过: {db_path.name} -> {t} (错误: {e})", file=sys.stderr)
-                        continue
-            except sqlite3.DatabaseError as e:
-                print(f"[警告] 数据库文件损坏或读取异常，已跳过: {db_path} (错误: {e})", file=sys.stderr)
+                with self.store.connect(relative) as conn:
+                    cur = conn.cursor()
+                    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")
+                    tables = [r[0] for r in cur.fetchall()]
+                    for t in tables:
+                        try:
+                            cur.execute(f"SELECT count(*) FROM {t}")
+                            cnt = cur.fetchone()[0]
+                            table_counts[t] = table_counts.get(t, 0) + cnt
+                        except (apsw.Error, DatabaseError) as e:
+                            print(f"[警告] 表读取异常，已跳过: {relative} -> {t} (错误: {e})", file=sys.stderr)
+                            continue
+            except (apsw.Error, DatabaseError) as e:
+                print(f"[警告] 数据库文件读取异常，已跳过: {relative} (错误: {e})", file=sys.stderr)
                 continue
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
 
         # 2. 匹配联系人映射并过滤非私聊
         for p_info in contact_map.values():
@@ -400,7 +402,7 @@ class ChatExportService:
         print(f"  提取消息记录共: {len(all_records)} 条")
         print("=" * 50)
 
-        target_dir = Path(output_dir).resolve() if output_dir else self.db_dir.parent
+        target_dir = Path(output_dir).resolve() if output_dir else Path.cwd() / "exports"
         target_dir.mkdir(parents=True, exist_ok=True)
 
         now = datetime.datetime.now(tz=self.tz)

@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 """QQ NT 联系人解析器
 
-从解密后的 profile_info.db 中提取 QQ 好友信息，构建 UID/UIN ↔ 昵称/备注双向索引。
+从在线 profile_info.db 中提取 QQ 好友信息，构建 UIN/UID ↔ 昵称/备注双向索引。
 """
 
-import sqlite3
+from __future__ import annotations
+
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Union
+
+from .config import PROFILE_DB
+
+if TYPE_CHECKING:
+    from ..db import QQStore
 
 
 @dataclass
@@ -30,8 +35,8 @@ class QQContact:
 class QQContactResolver:
     """QQ 联系人信息查询与解析服务"""
 
-    def __init__(self, decrypted_profile_db: Path):
-        self.db_path = Path(decrypted_profile_db).resolve()
+    def __init__(self, store: QQStore):
+        self._store = store
         self._uin_map: Dict[int, QQContact] = {}
         self._uid_map: Dict[str, QQContact] = {}
         self._contacts_list: List[QQContact] = []
@@ -40,12 +45,11 @@ class QQContactResolver:
     def load(self) -> None:
         if self._loaded:
             return
-        if not self.db_path.exists():
+        if not self._store.path(PROFILE_DB).is_file():
             return
 
-        conn = sqlite3.connect(self.db_path)
-        cur = conn.cursor()
-        try:
+        with self._store.connect_profile() as conn:
+            cur = conn.cursor()
             # profile_info_v6 列定义:
             # 1000: uid, 1002: uin, 20002: nick, 20009: remark, 1001: qid
             query = """
@@ -74,8 +78,6 @@ class QQContactResolver:
                 self._contacts_list.append(contact)
 
             self._loaded = True
-        finally:
-            conn.close()
 
     def get_by_uin(self, uin: Union[int, str]) -> Optional[QQContact]:
         self.load()

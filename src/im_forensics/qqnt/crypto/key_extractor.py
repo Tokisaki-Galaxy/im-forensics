@@ -8,20 +8,18 @@
 
 import ctypes
 import ctypes.wintypes as wt
-import hashlib
-import hmac
 import os
-import struct
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from ...db.cipher import PageCipher
+from ...db.layout import QQNT_LAYOUT
 from ..common.config import QQConfigManager
 
-EXT_HEADER = 1024
-PAGE_SIZE = 4096
-SALT_SIZE = 16
-RESERVE = 48
-KDF_ITER = 4000
+EXT_HEADER = QQNT_LAYOUT.header_size
+PAGE_SIZE = QQNT_LAYOUT.page_size
+SALT_SIZE = QQNT_LAYOUT.salt_size
+RESERVE = QQNT_LAYOUT.reserve_size
 
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_VM_READ = 0x0010
@@ -31,8 +29,13 @@ PAGE_READONLY = 0x02
 PAGE_EXECUTE_READ = 0x20
 PAGE_EXECUTE_READWRITE = 0x40
 
-kernel32 = ctypes.windll.kernel32
-psapi = ctypes.windll.psapi
+kernel32 = ctypes.windll.kernel32 if os.name == "nt" else None
+psapi = ctypes.windll.psapi if os.name == "nt" else None
+
+
+def _require_windows() -> None:
+    if kernel32 is None:
+        raise RuntimeError("QQ NT 密钥提取依赖 Windows 进程内存读取，仅支持 Windows")
 
 
 class MEMORY_BASIC_INFORMATION(ctypes.Structure):
@@ -49,24 +52,13 @@ class MEMORY_BASIC_INFORMATION(ctypes.Structure):
 
 
 def verify_key_hmac(page1_raw: bytes, enc_key_bytes: bytes) -> bool:
-    """验证 32 字节 AES 密钥与 Page 1 存储的 HMAC-SHA1 校验和是否吻合"""
+    """验证 32 字节 AES 密钥与 Page 1 存储的 HMAC 校验和是否吻合。
+
+    校验逻辑复用 :class:`PageCipher`，避免出现第二套实现。
+    """
     if len(page1_raw) < PAGE_SIZE:
         return False
-    salt = page1_raw[:SALT_SIZE]
-    hmac_salt = bytes(b ^ 0x3A for b in salt)
-    hmac_key = hashlib.pbkdf2_hmac("sha512", enc_key_bytes, hmac_salt, 2, 32)
-
-    content = page1_raw[SALT_SIZE : PAGE_SIZE - RESERVE]
-    iv = page1_raw[PAGE_SIZE - RESERVE : PAGE_SIZE - RESERVE + 16]
-    stored_hmac = page1_raw[PAGE_SIZE - RESERVE + 16 : PAGE_SIZE - RESERVE + 36]
-
-    computed_hmac = hmac.new(
-        hmac_key,
-        content + iv + struct.pack("<I", 1),
-        hashlib.sha1
-    ).digest()
-
-    return computed_hmac == stored_hmac
+    return PageCipher(QQNT_LAYOUT, enc_key_bytes).verify_page1(page1_raw)
 
 
 def get_db_salt(db_path: Path) -> Tuple[bytes, bytes]:
@@ -98,6 +90,7 @@ def find_qq_pids() -> List[int]:
 
 def is_wrapper_node_loaded(pid: int) -> bool:
     """检查指定 PID 进程是否加载了 wrapper.node 模块"""
+    _require_windows()
     h_proc = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
     if not h_proc:
         return False
@@ -123,6 +116,7 @@ def scan_process_memory_for_keys(pid: int, targets: dict) -> dict:
     targets: {salt_hex: (db_name, page1_raw)}
     返回: {db_name: (salt_hex, key_hex)}
     """
+    _require_windows()
     h_proc = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
     if not h_proc:
         return {}

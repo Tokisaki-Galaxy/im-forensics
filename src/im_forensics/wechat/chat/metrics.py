@@ -66,14 +66,14 @@ def calculate_chat_metrics(
 
         sender = m["sender_wxid"]
         content = m.get("content") or ""
-        
+
         # 针对字数统计做清洗，剥离长 XML / 引用卡片等非用户手打文字
         clean_text = content
         if " (引用 " in clean_text:
             clean_text = clean_text.split(" (引用 ")[0]
         if clean_text.startswith("<?xml") or clean_text.startswith("<msg"):
             clean_text = ""
-        
+
         char_len = len(clean_text)
 
         is_user = (sender == user_wxid)
@@ -118,7 +118,7 @@ def calculate_chat_metrics(
             if prev_sender != sender and delta_sec >= 0:
                 hour = dt.hour
                 is_day = 9 <= hour < 18
-                is_night = 18 <= hour < 24
+                is_night = not is_day
 
                 if is_user:
                     user_latencies_all.append(delta_sec)

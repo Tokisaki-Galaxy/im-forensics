@@ -6,15 +6,15 @@
 """
 
 import datetime
-import json
-import sqlite3
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional
 
+from ..common.config import MESSAGE_DB
 from ..common.contact_resolver import QQContactResolver
 from ..common.time_utils import format_timestamp
 from ..crypto.proto_parser import QQMsgContentParser
+from ..db import QQStore
 
 
 @dataclass
@@ -27,6 +27,7 @@ class C2CMessage:
     is_self: bool
     sender_name: str
     msg_type: int
+    is_system: bool
     display_text: str
     text_only: str
     char_count: int
@@ -35,19 +36,24 @@ class C2CMessage:
 class QQChatService:
     """QQ NT 聊天记录服务"""
 
-    def __init__(self, decrypted_msg_db: Path, contact_resolver: QQContactResolver, my_uin: int):
-        self.db_path = Path(decrypted_msg_db).resolve()
+    def __init__(
+        self,
+        store: QQStore,
+        contact_resolver: QQContactResolver,
+        my_uin: Optional[int] = None,
+    ):
+        self.store = store
         self.contact_resolver = contact_resolver
-        self.my_uin = my_uin
+        self.my_uin = int(my_uin) if my_uin else store.uin
 
-    def _get_connection(self) -> sqlite3.Connection:
-        if not self.db_path.exists():
-            raise FileNotFoundError(f"解密消息库不存在: {self.db_path}")
-        return sqlite3.connect(self.db_path)
+    @property
+    def db_path(self) -> Path:
+        return self.store.path(MESSAGE_DB)
 
     def _row_to_message(self, row: tuple) -> C2CMessage:
         msg_id, msg_time, msg_direction, peer_uin, sender_uin, msg_type, msg_blob = row
         is_self = (sender_uin == self.my_uin) or (msg_direction in (1, 2))
+        is_system = msg_direction == 3
 
         parsed = QQMsgContentParser.parse_msg_blob(msg_blob)
 
@@ -65,6 +71,7 @@ class QQChatService:
             is_self=is_self,
             sender_name=sender_name,
             msg_type=msg_type,
+            is_system=is_system,
             display_text=parsed["display_text"],
             text_only=parsed["text_only"],
             char_count=parsed["raw_text_length"]
@@ -72,13 +79,12 @@ class QQChatService:
 
     def get_c2c_peers(self) -> List[Dict[str, Any]]:
         """获取所有发生过私聊的联系人及消息汇总"""
-        conn = self._get_connection()
-        cur = conn.cursor()
-        try:
+        with self.store.connect_messages() as conn:
+            cur = conn.cursor()
             query = """
             SELECT "40030" as peer, count(*) as cnt, max("40050") as last_time
             FROM c2c_msg_table
-            WHERE "40030" IS NOT NULL AND "40030" > 0
+            WHERE "40030" IS NOT NULL AND "40030" > 0 AND "40013" != 3
             GROUP BY "40030"
             ORDER BY last_time DESC
             """
@@ -97,14 +103,11 @@ class QQChatService:
                     "remark": c.remark if c else ""
                 })
             return results
-        finally:
-            conn.close()
 
     def get_recent(self, peer_uin: int, limit: int = 50) -> List[C2CMessage]:
         """获取与指定 peer 的最新 N 条私聊记录（按时间正序）"""
-        conn = self._get_connection()
-        cur = conn.cursor()
-        try:
+        with self.store.connect_messages() as conn:
+            cur = conn.cursor()
             query = """
             SELECT "40001", "40050", "40013", "40030", "40033", "40011", "40800"
             FROM c2c_msg_table
@@ -116,8 +119,6 @@ class QQChatService:
             rows = cur.fetchall()
             messages = [self._row_to_message(r) for r in reversed(rows)]
             return messages
-        finally:
-            conn.close()
 
     def search_messages(
         self,
@@ -127,9 +128,8 @@ class QQChatService:
         max_results: int = 50
     ) -> List[Dict[str, Any]]:
         """全文检索私聊消息并附带上下文"""
-        conn = self._get_connection()
-        cur = conn.cursor()
-        try:
+        with self.store.connect_messages() as conn:
+            cur = conn.cursor()
             if peer_uin:
                 sql = """
                 SELECT "40001", "40050", "40013", "40030", "40033", "40011", "40800"
@@ -178,8 +178,6 @@ class QQChatService:
                     "context": context_msgs
                 })
             return results
-        finally:
-            conn.close()
 
     def get_ranking(self, top_n: int = 20) -> List[Dict[str, Any]]:
         """获取私聊活跃度排行榜"""
@@ -188,9 +186,8 @@ class QQChatService:
 
     def analyze_relationship(self, peer_uin: int) -> Dict[str, Any]:
         """计算与指定联系人的深度关系动力学指标（对齐 AGENTS.md 子代理一量化基线规范）"""
-        conn = self._get_connection()
-        cur = conn.cursor()
-        try:
+        with self.store.connect_messages() as conn:
+            cur = conn.cursor()
             sql = """
             SELECT "40001", "40050", "40013", "40030", "40033", "40011", "40800"
             FROM c2c_msg_table
@@ -199,6 +196,7 @@ class QQChatService:
             """
             cur.execute(sql, (peer_uin,))
             rows = cur.fetchall()
+
             if not rows:
                 raise ValueError(f"未找到与 QQ 号 {peer_uin} 的私聊记录")
 
@@ -207,7 +205,7 @@ class QQChatService:
             contact = self.contact_resolver.get_by_uin(peer_uin)
             display_name = contact.display_name if contact else str(peer_uin)
 
-            total_count = len(messages)
+            total_count = sum(1 for msg in messages if not msg.is_system)
             my_count = 0
             peer_count = 0
             my_chars = 0
@@ -239,6 +237,9 @@ class QQChatService:
             prev_msg: Optional[C2CMessage] = None
 
             for msg in messages:
+                if msg.is_system:
+                    # 系统提示不代表任何一方的发言，不参与节奏统计
+                    continue
                 if msg.is_self:
                     my_count += 1
                     my_chars += msg.char_count
@@ -288,73 +289,71 @@ class QQChatService:
                                 all_delays_me.append(gap)
                                 if 9 <= hour < 18:
                                     daytime_delays_me.append(gap)
-                                elif 18 <= hour < 24:
+                                else:
                                     nighttime_delays_me.append(gap)
                             else:
                                 all_delays_peer.append(gap)
                                 if 9 <= hour < 18:
                                     daytime_delays_peer.append(gap)
-                                elif 18 <= hour < 24:
+                                else:
                                     nighttime_delays_peer.append(gap)
 
                 prev_msg = msg
 
-            def median(lst: List[float]) -> float:
-                if not lst:
-                    return 0.0
-                s = sorted(lst)
-                n = len(s)
-                mid = n // 2
-                if n % 2 == 1:
-                    return float(s[mid])
-                return (s[mid - 1] + s[mid]) / 2.0
+        def median(lst: List[float]) -> float:
+            if not lst:
+                return 0.0
+            s = sorted(lst)
+            n = len(s)
+            mid = n // 2
+            if n % 2 == 1:
+                return float(s[mid])
+            return (s[mid - 1] + s[mid]) / 2.0
 
-            first_time = messages[0].msg_time
-            last_time = messages[-1].msg_time
-            span_days = max(1, (last_time - first_time) / 86400.0)
+        first_time = messages[0].msg_time
+        last_time = messages[-1].msg_time
+        span_days = max(1, (last_time - first_time) / 86400.0)
 
-            return {
-                "metadata": {
-                    "peer_uin": peer_uin,
-                    "display_name": display_name,
-                    "nick": contact.nick if contact else "",
-                    "remark": contact.remark if contact else "",
-                    "first_msg_time": format_timestamp(first_time),
-                    "last_msg_time": format_timestamp(last_time),
-                    "time_span_days": round(span_days, 1),
+        return {
+            "metadata": {
+                "peer_uin": peer_uin,
+                "display_name": display_name,
+                "nick": contact.nick if contact else "",
+                "remark": contact.remark if contact else "",
+                "first_msg_time": format_timestamp(first_time),
+                "last_msg_time": format_timestamp(last_time),
+                "time_span_days": round(span_days, 1),
+            },
+            "volume_metrics": {
+                "total_messages": total_count,
+                "my_messages": my_count,
+                "peer_messages": peer_count,
+                "message_ratio": round(my_count / peer_count, 2) if peer_count > 0 else None,
+                "total_chars": my_chars + peer_chars,
+                "my_chars": my_chars,
+                "peer_chars": peer_chars,
+                "char_ratio": round(my_chars / peer_chars, 2) if peer_chars > 0 else None,
+                "my_avg_chars_per_msg": round(my_chars / my_count, 2) if my_count > 0 else 0,
+                "peer_avg_chars_per_msg": round(peer_chars / peer_count, 2) if peer_count > 0 else 0,
+            },
+            "latency_metrics": {
+                "me": {
+                    "median_delay_sec": round(median(all_delays_me), 1),
+                    "daytime_median_delay_sec": round(median(daytime_delays_me), 1),
+                    "nighttime_median_delay_sec": round(median(nighttime_delays_me), 1),
                 },
-                "volume_metrics": {
-                    "total_messages": total_count,
-                    "my_messages": my_count,
-                    "peer_messages": peer_count,
-                    "message_ratio": round(my_count / peer_count, 2) if peer_count > 0 else None,
-                    "total_chars": my_chars + peer_chars,
-                    "my_chars": my_chars,
-                    "peer_chars": peer_chars,
-                    "char_ratio": round(my_chars / peer_chars, 2) if peer_chars > 0 else None,
-                    "my_avg_chars_per_msg": round(my_chars / my_count, 2) if my_count > 0 else 0,
-                    "peer_avg_chars_per_msg": round(peer_chars / peer_count, 2) if peer_count > 0 else 0,
-                },
-                "latency_metrics": {
-                    "me": {
-                        "median_delay_sec": round(median(all_delays_me), 1),
-                        "daytime_median_delay_sec": round(median(daytime_delays_me), 1),
-                        "nighttime_median_delay_sec": round(median(nighttime_delays_me), 1),
-                    },
-                    "peer": {
-                        "median_delay_sec": round(median(all_delays_peer), 1),
-                        "daytime_median_delay_sec": round(median(daytime_delays_peer), 1),
-                        "nighttime_median_delay_sec": round(median(nighttime_delays_peer), 1),
-                    }
-                },
-                "burst_metrics": {
-                    "my_follow_ups_after_30min": my_follow_ups,
-                    "peer_follow_ups_after_30min": peer_follow_ups,
-                    "my_max_consecutive_messages": my_max_consecutive,
-                    "peer_max_consecutive_messages": peer_max_consecutive,
-                },
-                "hourly_distribution": hourly_counts,
-                "daily_series": daily_series
-            }
-        finally:
-            conn.close()
+                "peer": {
+                    "median_delay_sec": round(median(all_delays_peer), 1),
+                    "daytime_median_delay_sec": round(median(daytime_delays_peer), 1),
+                    "nighttime_median_delay_sec": round(median(nighttime_delays_peer), 1),
+                }
+            },
+            "burst_metrics": {
+                "my_follow_ups_after_30min": my_follow_ups,
+                "peer_follow_ups_after_30min": peer_follow_ups,
+                "my_max_consecutive_messages": my_max_consecutive,
+                "peer_max_consecutive_messages": peer_max_consecutive,
+            },
+            "hourly_distribution": hourly_counts,
+            "daily_series": daily_series
+        }
