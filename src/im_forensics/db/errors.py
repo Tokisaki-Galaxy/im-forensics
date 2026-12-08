@@ -26,3 +26,17 @@ class PageAuthError(CipherError):
     def __init__(self, page_number: int):
         super().__init__(f"第 {page_number} 页校验失败")
         self.page_number = page_number
+
+
+class LockPageBoundaryError(DatabaseError):
+    """数据库页号范围覆盖 SQLite 锁字节页，无法用标准 SQLite 寻址。"""
+
+    def __init__(self, path: object, lock_page: int, page_count: int):
+        super().__init__(
+            f"{path} 共 {page_count} 页，跨过了 SQLite 保留的锁字节页 {lock_page}，"
+            "该页在当前 SQLite 构建下不可寻址。这是客户端私有头造成的页编号偏移，"
+            "不代表数据损坏。"
+        )
+        self.path = path
+        self.lock_page = lock_page
+        self.page_count = page_count

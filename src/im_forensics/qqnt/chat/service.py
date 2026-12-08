@@ -193,6 +193,7 @@ class QQChatService:
             """
             cur.execute(sql, (peer_uin,))
             rows = cur.fetchall()
+
             if not rows:
                 raise ValueError(f"未找到与 QQ 号 {peer_uin} 的私聊记录")
 
@@ -247,106 +248,106 @@ class QQChatService:
                 if day_str not in daily_series:
                     daily_series[day_str] = {"total": 0, "me": 0, "peer": 0}
                 daily_series[day_str]["total"] += 1
-                if msg.is_self:
-                    daily_series[day_str]["me"] += 1
-                else:
-                    daily_series[day_str]["peer"] += 1
+        if msg.is_self:
+            daily_series[day_str]["me"] += 1
+        else:
+            daily_series[day_str]["peer"] += 1
 
-                # 连续发送分析
-                if cur_sender == msg.is_self:
-                    cur_consecutive += 1
-                else:
-                    cur_sender = msg.is_self
-                    cur_consecutive = 1
+        # 连续发送分析
+        if cur_sender == msg.is_self:
+            cur_consecutive += 1
+        else:
+            cur_sender = msg.is_self
+            cur_consecutive = 1
 
-                if msg.is_self:
-                    my_max_consecutive = max(my_max_consecutive, cur_consecutive)
-                else:
-                    peer_max_consecutive = max(peer_max_consecutive, cur_consecutive)
+        if msg.is_self:
+            my_max_consecutive = max(my_max_consecutive, cur_consecutive)
+        else:
+            peer_max_consecutive = max(peer_max_consecutive, cur_consecutive)
 
-                # 回复延迟与追发判定
-                if prev_msg:
-                    gap = msg.msg_time - prev_msg.msg_time
-                    if gap >= 0:
-                        if prev_msg.is_self == msg.is_self:
-                            # 追发判定：同一人两次发送间隔 >= 30 分钟
-                            if gap >= follow_up_gap_sec:
-                                if msg.is_self:
-                                    my_follow_ups += 1
-                                else:
-                                    peer_follow_ups += 1
+        # 回复延迟与追发判定
+        if prev_msg:
+            gap = msg.msg_time - prev_msg.msg_time
+            if gap >= 0:
+                if prev_msg.is_self == msg.is_self:
+                    # 追发判定：同一人两次发送间隔 >= 30 分钟
+                    if gap >= follow_up_gap_sec:
+                        if msg.is_self:
+                            my_follow_ups += 1
                         else:
-                            # 身份切换：回复延迟
-                            hour = dt.hour
-                            if msg.is_self:
-                                all_delays_me.append(gap)
-                                if 9 <= hour < 18:
-                                    daytime_delays_me.append(gap)
-                                elif 18 <= hour < 24:
-                                    nighttime_delays_me.append(gap)
-                            else:
-                                all_delays_peer.append(gap)
-                                if 9 <= hour < 18:
-                                    daytime_delays_peer.append(gap)
-                                elif 18 <= hour < 24:
-                                    nighttime_delays_peer.append(gap)
+                            peer_follow_ups += 1
+                else:
+                    # 身份切换：回复延迟
+                    hour = dt.hour
+                    if msg.is_self:
+                        all_delays_me.append(gap)
+                        if 9 <= hour < 18:
+                            daytime_delays_me.append(gap)
+                        elif 18 <= hour < 24:
+                            nighttime_delays_me.append(gap)
+                    else:
+                        all_delays_peer.append(gap)
+                        if 9 <= hour < 18:
+                            daytime_delays_peer.append(gap)
+                        elif 18 <= hour < 24:
+                            nighttime_delays_peer.append(gap)
 
-                prev_msg = msg
+        prev_msg = msg
 
-            def median(lst: List[float]) -> float:
-                if not lst:
-                    return 0.0
-                s = sorted(lst)
-                n = len(s)
-                mid = n // 2
-                if n % 2 == 1:
-                    return float(s[mid])
-                return (s[mid - 1] + s[mid]) / 2.0
+        def median(lst: List[float]) -> float:
+            if not lst:
+                return 0.0
+            s = sorted(lst)
+            n = len(s)
+            mid = n // 2
+            if n % 2 == 1:
+                return float(s[mid])
+            return (s[mid - 1] + s[mid]) / 2.0
 
-            first_time = messages[0].msg_time
-            last_time = messages[-1].msg_time
-            span_days = max(1, (last_time - first_time) / 86400.0)
+        first_time = messages[0].msg_time
+        last_time = messages[-1].msg_time
+        span_days = max(1, (last_time - first_time) / 86400.0)
 
-            return {
-                "metadata": {
-                    "peer_uin": peer_uin,
-                    "display_name": display_name,
-                    "nick": contact.nick if contact else "",
-                    "remark": contact.remark if contact else "",
-                    "first_msg_time": format_timestamp(first_time),
-                    "last_msg_time": format_timestamp(last_time),
-                    "time_span_days": round(span_days, 1),
+        return {
+            "metadata": {
+                "peer_uin": peer_uin,
+                "display_name": display_name,
+                "nick": contact.nick if contact else "",
+                "remark": contact.remark if contact else "",
+                "first_msg_time": format_timestamp(first_time),
+                "last_msg_time": format_timestamp(last_time),
+                "time_span_days": round(span_days, 1),
+            },
+            "volume_metrics": {
+                "total_messages": total_count,
+                "my_messages": my_count,
+                "peer_messages": peer_count,
+                "message_ratio": round(my_count / peer_count, 2) if peer_count > 0 else None,
+                "total_chars": my_chars + peer_chars,
+                "my_chars": my_chars,
+                "peer_chars": peer_chars,
+                "char_ratio": round(my_chars / peer_chars, 2) if peer_chars > 0 else None,
+                "my_avg_chars_per_msg": round(my_chars / my_count, 2) if my_count > 0 else 0,
+                "peer_avg_chars_per_msg": round(peer_chars / peer_count, 2) if peer_count > 0 else 0,
+            },
+            "latency_metrics": {
+                "me": {
+                    "median_delay_sec": round(median(all_delays_me), 1),
+                    "daytime_median_delay_sec": round(median(daytime_delays_me), 1),
+                    "nighttime_median_delay_sec": round(median(nighttime_delays_me), 1),
                 },
-                "volume_metrics": {
-                    "total_messages": total_count,
-                    "my_messages": my_count,
-                    "peer_messages": peer_count,
-                    "message_ratio": round(my_count / peer_count, 2) if peer_count > 0 else None,
-                    "total_chars": my_chars + peer_chars,
-                    "my_chars": my_chars,
-                    "peer_chars": peer_chars,
-                    "char_ratio": round(my_chars / peer_chars, 2) if peer_chars > 0 else None,
-                    "my_avg_chars_per_msg": round(my_chars / my_count, 2) if my_count > 0 else 0,
-                    "peer_avg_chars_per_msg": round(peer_chars / peer_count, 2) if peer_count > 0 else 0,
-                },
-                "latency_metrics": {
-                    "me": {
-                        "median_delay_sec": round(median(all_delays_me), 1),
-                        "daytime_median_delay_sec": round(median(daytime_delays_me), 1),
-                        "nighttime_median_delay_sec": round(median(nighttime_delays_me), 1),
-                    },
-                    "peer": {
-                        "median_delay_sec": round(median(all_delays_peer), 1),
-                        "daytime_median_delay_sec": round(median(daytime_delays_peer), 1),
-                        "nighttime_median_delay_sec": round(median(nighttime_delays_peer), 1),
-                    }
-                },
-                "burst_metrics": {
-                    "my_follow_ups_after_30min": my_follow_ups,
-                    "peer_follow_ups_after_30min": peer_follow_ups,
-                    "my_max_consecutive_messages": my_max_consecutive,
-                    "peer_max_consecutive_messages": peer_max_consecutive,
-                },
-                "hourly_distribution": hourly_counts,
-                "daily_series": daily_series
-            }
+                "peer": {
+                    "median_delay_sec": round(median(all_delays_peer), 1),
+                    "daytime_median_delay_sec": round(median(daytime_delays_peer), 1),
+                    "nighttime_median_delay_sec": round(median(nighttime_delays_peer), 1),
+                }
+            },
+            "burst_metrics": {
+                "my_follow_ups_after_30min": my_follow_ups,
+                "peer_follow_ups_after_30min": peer_follow_ups,
+                "my_max_consecutive_messages": my_max_consecutive,
+                "peer_max_consecutive_messages": peer_max_consecutive,
+            },
+            "hourly_distribution": hourly_counts,
+            "daily_series": daily_series
+        }

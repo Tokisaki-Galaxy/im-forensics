@@ -29,11 +29,15 @@ try:
     from im_forensics.wechat.common.config import WeChatConfig
     from im_forensics.wechat.db import WeChatStore
     from im_forensics.wechat.sns.service import SnsExportService
+    from im_forensics.db import WrongKeyError
+    from im_forensics.db.layout import WECHAT_LAYOUT
 except ImportError:
     from chat.service import ChatExportService
     from common.config import WeChatConfig
     from db import WeChatStore
     from sns.service import SnsExportService
+    from im_forensics.db import WrongKeyError
+    from im_forensics.db.layout import WECHAT_LAYOUT
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -103,6 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="截止时间 (例如 2026-09-10, 0910)"
     )
     analyze_p.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出指标报表")
+    analyze_p.add_argument("-o", "--output", default=None, help="将指标报表保存为 JSON 文件")
     analyze_p.add_argument("-d", "--db-dir", default=None, help="微信在线 db_storage 目录")
 
     # 5. 联系人消息总数排行榜子命令 (rank)
@@ -140,12 +145,36 @@ def build_parser() -> argparse.ArgumentParser:
 
 def handle_doctor(args: argparse.Namespace) -> None:
     config = WeChatConfig()
-    set_key = (args.set_key or "").strip()
-    if set_key:
-        config.store_key(set_key)
-    store = WeChatStore.from_config(db_dir=args.db_dir, key=set_key or None)
-    if set_key:
+    provided = (args.set_key or "").strip()
+    key = None
+    if provided:
+        try:
+            key = bytes.fromhex(provided)
+        except ValueError:
+            key = None
+        if key is None or len(key) != 32:
+            print("[错误] 密钥必须是 64 位十六进制字符串（32 字节）", file=sys.stderr)
+            sys.exit(1)
+
+    store = WeChatStore.from_config(db_dir=args.db_dir, key=key or None)
+    probe = "contact/contact.db"
+    if not (store.db_dir / probe).is_file():
+        shards = store.message_shards()
+        if not shards:
+            print(f"[错误] {store.db_dir} 下没有可用的数据库", file=sys.stderr)
+            sys.exit(1)
+        probe = shards[0].relative_to(store.db_dir).as_posix()
+
+    try:
+        store.database(probe)  # 打开即校验密钥
+    except WrongKeyError:
+        print("[错误] 密钥与数据库不匹配，请确认 WECHAT_DB_KEY 或 config.json", file=sys.stderr)
+        sys.exit(1)
+
+    if provided:
+        config.store_key(provided)
         config.store_db_dir(store.db_dir)
+        print("[完成] 密钥已校验并写入配置文件")
 
     try:
         fingerprint = hashlib.sha256(config.key_bytes()).hexdigest()[:16]
@@ -163,17 +192,20 @@ def handle_doctor(args: argparse.Namespace) -> None:
     print(f"数据目录: {store.db_dir}")
     print(f"密钥指纹: {fingerprint}")
     print("-" * 78)
-    print(f"{'库':<32}{'大小':>10}{'页数':>10}{'WAL已提交':>12}{'陈旧帧':>8}")
+    print(f"{'库':<32}{'大小':>10}{'页数':>10}{'WAL页':>10}{'陈旧帧':>8}")
 
     total_pages = 0
     total_wal = 0
+    boundary = []
     for relative in targets:
         status = store.database(relative).status()
         total_pages += status.page_count
-        total_wal += status.wal_applied
+        total_wal += status.wal_pages
+        if status.page_count >= WECHAT_LAYOUT.lock_page():
+            boundary.append(relative)
         print(
             f"{relative:<32}{status.size_bytes / 1048576:>9.1f}M"
-            f"{status.page_count:>10}{status.wal_applied:>12}{status.wal_stale:>8}"
+            f"{status.page_count:>10}{status.wal_pages:>10}{status.wal_stale:>8}"
         )
 
     contact_rel = "contact/contact.db"
@@ -184,7 +216,13 @@ def handle_doctor(args: argparse.Namespace) -> None:
         contacts = 0
 
     print("-" * 78)
-    print(f"库数量 {len(targets)}，总页数 {total_pages}，WAL 待回放页 {total_wal}，联系人 {contacts}")
+    print(f"库数量 {len(targets)}，总页数 {total_pages}，WAL 已提交页 {total_wal}，联系人 {contacts}")
+    if boundary:
+        print(
+            f"[注意] {', '.join(boundary)} 跨过 SQLite 锁字节页，"
+            "涉及该页的表在当前 SQLite 构建下无法寻址，报错会是 PageAuthError 或 malformed，"
+            "并非数据损坏。"
+        )
     print("提示: 所有查询都在线按页解密，不会写出任何副本文件。")
     print("=" * 78)
 
@@ -323,6 +361,13 @@ def handle_analyze(args: argparse.Namespace) -> None:
         since=args.since,
         until=args.until,
     )
+
+    if args.output:
+        out_path = Path(args.output).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as handle:
+            json.dump(res, handle, ensure_ascii=False, indent=2)
+        print(f"[完成] 指标报表已保存至: {out_path}")
 
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

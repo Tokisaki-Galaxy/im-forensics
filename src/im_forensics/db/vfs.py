@@ -25,6 +25,8 @@ from .wal import EMPTY_SNAPSHOT, WalSnapshot
 _NAME_LOCK = threading.Lock()
 _NAME_COUNTER = 0
 
+_WRITE_FLAGS = apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE
+
 
 def _next_vfs_name(prefix: str = "imforensics") -> str:
     global _NAME_COUNTER
@@ -38,17 +40,14 @@ class VfsStats:
     """解密统计，用于 CLI 展示与测试断言。"""
 
     pages_decrypted: int = 0
-    bytes_decrypted: int = 0
     cache_hits: int = 0
     cache_evictions: int = 0
     auth_retries: int = 0
-    wal_pages_used: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def record_decrypt(self, page_size: int) -> None:
+    def record_decrypt(self) -> None:
         with self.lock:
             self.pages_decrypted += 1
-            self.bytes_decrypted += page_size
 
     def record_hit(self) -> None:
         with self.lock:
@@ -57,10 +56,6 @@ class VfsStats:
     def record_retry(self) -> None:
         with self.lock:
             self.auth_retries += 1
-
-    def record_wal_page(self) -> None:
-        with self.lock:
-            self.wal_pages_used += 1
 
     def record_eviction(self) -> None:
         with self.lock:
@@ -99,6 +94,11 @@ class _PageCache:
             self._items[page_number] = page
             self._bytes += len(page)
 
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._bytes = 0
+
 
 class DecryptedFile(apsw.VFSFile):
     """把解密后的页序列伪装成一个普通只读文件。"""
@@ -117,6 +117,16 @@ class DecryptedFile(apsw.VFSFile):
 
     def xFileSize(self) -> int:
         return self._owner.file_size(super().xFileSize())
+
+    def xFetch(self, amount: int, offset: int):
+        # 不允许 mmap：默认 VFS 会映射到密文，必须走按页解密
+        return None
+
+    def xWrite(self, data: bytes, offset: int) -> None:
+        raise OSError("在线数据库为只读挂载，拒绝写入")
+
+    def xTruncate(self, size: int) -> None:
+        raise OSError("在线数据库为只读挂载，拒绝截断")
 
 
 class DecryptedVFS(apsw.VFS):
@@ -150,7 +160,12 @@ class DecryptedVFS(apsw.VFS):
     def wal(self) -> WalSnapshot:
         return self._wal
 
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
     def xOpen(self, name, flags):
+        if flags[0] & _WRITE_FLAGS:
+            raise OSError("在线数据库为只读挂载，拒绝写入")
         if name is None:
             return apsw.VFSFile("", name, flags)
         return DecryptedFile(self, name, flags)
@@ -169,7 +184,6 @@ class DecryptedVFS(apsw.VFS):
 
         wal_page = self._wal.pages.get(page_number)
         if wal_page is not None:
-            self.stats.record_wal_page()
             self._cache.put(page_number, wal_page)
             return wal_page
 
@@ -187,7 +201,7 @@ class DecryptedVFS(apsw.VFS):
                     time.sleep(0.002 * (attempt + 1))
                     continue
                 raise
-            self.stats.record_decrypt(self._layout.page_size)
+            self.stats.record_decrypt()
             self._cache.put(page_number, page)
             return page
         raise last_error or PageAuthError(page_number)

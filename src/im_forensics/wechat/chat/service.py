@@ -159,6 +159,11 @@ class ChatExportService:
 
         table_name = f"Msg_{hashlib.md5(target_wxid.encode('utf-8')).hexdigest()}"
         msg_dbs = self.store.message_shards()
+        if not msg_dbs:
+            raise DatabaseError(
+                f"{self.db_dir / 'message'} 下没有任何 message_N.db 分卷，"
+                "微信 4.x 的在线库应当包含这些分卷"
+            )
         shard_relatives = [p.relative_to(self.db_dir).as_posix() for p in msg_dbs]
         self.store.warm(shard_relatives)
 

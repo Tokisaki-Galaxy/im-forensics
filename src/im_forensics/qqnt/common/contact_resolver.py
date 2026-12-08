@@ -4,11 +4,15 @@
 从在线 profile_info.db 中提取 QQ 好友信息，构建 UIN/UID ↔ 昵称/备注双向索引。
 """
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from __future__ import annotations
 
-from ..db import QQStore
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Dict, List, Optional, Union
+
 from .config import PROFILE_DB
+
+if TYPE_CHECKING:
+    from ..db import QQStore
 
 
 @dataclass

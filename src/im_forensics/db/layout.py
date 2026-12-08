@@ -23,6 +23,9 @@ from dataclasses import dataclass
 
 SQLITE_HEADER = b"SQLite format 3\x00"
 
+#: SQLite 锁字节所在偏移，页号由此推导（见 :meth:`PageLayout.lock_page`）。
+PENDING_BYTE = 0x40000000
+
 
 @dataclass(frozen=True)
 class PageLayout:
@@ -51,24 +54,21 @@ class PageLayout:
             raise ValueError("非直接密钥模式必须指定 KDF 迭代次数")
 
     @property
-    def ciphertext_size(self) -> int:
-        """非 Page 1 页中参与加密的字节数。"""
-        return self.page_size - self.reserve_size
-
-    @property
     def mac_offset(self) -> int:
         """MAC 在页内的起始偏移。"""
         return self.page_size - self.reserve_size + self.iv_size
 
-    @property
-    def wal_page_size(self) -> int:
-        return self.page_size
+    def lock_page(self) -> int:
+        """SQLite 预留的锁字节页页号（1 基）。
 
-    def ciphertext_size_for(self, page_number: int) -> int:
-        """指定页中参与加密的字节数（Page 1 少了 salt）。"""
-        if page_number == 1:
-            return self.ciphertext_size - self.salt_size
-        return self.ciphertext_size
+        SQLite 页管理器拒绝读写这一页。若数据库的页号范围覆盖它，说明
+        该库的页编号基准与当前 SQLite 不同，读取会在这一页上失败。
+        """
+        return PENDING_BYTE // self.page_size + 1
+
+    def crosses_lock_page(self, page_count: int) -> bool:
+        """页号范围是否覆盖 SQLite 的锁字节页。"""
+        return page_count >= self.lock_page()
 
 
 WECHAT_LAYOUT = PageLayout()

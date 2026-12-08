@@ -137,5 +137,5 @@ def test_status_reports_pending_wal(tmp_path, wechat_key):
     database, _salt, _plain = _make_db(tmp_path, WECHAT_LAYOUT, wechat_key)
     status = database.status()
     assert status.page_count > 0
-    assert status.wal_applied == 0
+    assert status.wal_pages == 0
     assert status.has_pending_wal is False

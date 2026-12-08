@@ -19,6 +19,7 @@ analysis_reports/data/
 
 # 账号密钥与连接配置（包含 key 与 salt）
 **/config.json
+**/config.json.bak
 *.key
 *.salt
 

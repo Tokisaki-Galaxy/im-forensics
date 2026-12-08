@@ -22,11 +22,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
 CONFIG_ENV = "IM_FORENSICS_CONFIG"
 CONFIG_FILENAME = "config.json"
+
+#: 旧版扁平的 QQ 配置键，读取时自动迁移到 ``qqnt`` 段。
+LEGACY_QQ_KEYS = ("uin", "db_dir", "cache_dir", "databases")
 
 
 def default_config_path() -> Path:
@@ -48,6 +52,7 @@ class Config:
         self._path = Path(path).expanduser().resolve() if path else default_config_path()
         self._data: dict[str, Any] = {}
         self._loaded = False
+        self._migrated = False
 
     @property
     def path(self) -> Path:
@@ -62,14 +67,37 @@ class Config:
                     data = json.load(handle)
                 if isinstance(data, dict):
                     self._data = data
-            except (OSError, json.JSONDecodeError):
-                self._data = {}
+            except OSError as exc:
+                raise RuntimeError(f"无法读取配置文件 {self._path}: {exc}") from exc
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"配置文件不是合法的 JSON: {self._path}: {exc}") from exc
+        self._migrate_legacy()
         self._loaded = True
+
+    def _migrate_legacy(self) -> None:
+        """把旧版顶层的 QQ 配置搬进 ``qqnt`` 段。"""
+        legacy = {key: self._data.pop(key) for key in LEGACY_QQ_KEYS if key in self._data}
+        if not legacy:
+            return
+        section = self._data.get("qqnt")
+        if not isinstance(section, dict):
+            section = {}
+            self._data["qqnt"] = section
+        for key, value in legacy.items():
+            if key == "cache_dir":
+                continue
+            section.setdefault(key, value)
+        self._migrated = True
 
     @property
     def data(self) -> dict[str, Any]:
         self._ensure_loaded()
         return self._data
+
+    @property
+    def migrated(self) -> bool:
+        """加载时是否发生过旧版结构迁移。"""
+        return self._migrated
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.data.get(key, default)
@@ -90,7 +118,14 @@ class Config:
     def save(self) -> None:
         self._ensure_loaded()
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        if self._path.is_file():
+            backup = self._path.with_name(self._path.name + ".bak")
+            try:
+                shutil.copy2(self._path, backup)
+            except OSError:
+                pass
         tmp = self._path.with_name(self._path.name + ".tmp")
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(self._data, handle, ensure_ascii=False, indent=2)
         tmp.replace(self._path)
+        self._migrated = False

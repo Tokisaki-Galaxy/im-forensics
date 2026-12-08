@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from ..db import WeChatStore
+if TYPE_CHECKING:
+    from ..db import WeChatStore
 
 
 @dataclass

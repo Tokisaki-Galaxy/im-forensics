@@ -6,12 +6,20 @@
 - 在打开时校验密钥，密钥不对立即报 :class:`WrongKeyError`
 - 每次 :meth:`connect` 重新读取 WAL，拿到当前已提交状态
 - 以只读 ``immutable=1`` 方式挂载自定义 VFS，不产生任何副本文件
+
+关于 SQLite 锁字节页：SQLite 把文件 1GiB 偏移处（4096 字节页下即第
+262145 页）保留给锁字节，页管理器拒绝寻址该页。QQ NT 在文件前面加了
+1024 字节私有头，页号基准随之错开一页，库自身留空的“锁页”落在
+262144。页数超过 262145 时，真实的 262145 页就在 SQLite 的保留位上。
+遇到这种情况整库不可寻址，:meth:`boundary_error` 会返回带说明的错误，
+而不是让它伪装成数据损坏。
 """
 
 from __future__ import annotations
 
 import contextlib
 import struct
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -19,7 +27,7 @@ from typing import Iterator
 import apsw
 
 from .cipher import PageCipher
-from .errors import DatabaseError, WrongKeyError
+from .errors import DatabaseError, LockPageBoundaryError, WrongKeyError
 from .layout import PageLayout
 from .wal import EMPTY_SNAPSHOT, WalSnapshot, load_wal
 from .vfs import DecryptedVFS, unregister
@@ -35,9 +43,10 @@ class DatabaseStatus:
     page_size: int
     page_count: int
     wal_frames: int
-    wal_applied: int
+    wal_commits: int
+    wal_pages: int
     wal_stale: int
-    wal_page_count: int | None
+    wal_skipped: int
 
     @property
     def size_bytes(self) -> int:
@@ -45,7 +54,7 @@ class DatabaseStatus:
 
     @property
     def has_pending_wal(self) -> bool:
-        return self.wal_applied > 0
+        return self.wal_pages > 0
 
 
 class DecryptedDatabase:
@@ -69,16 +78,30 @@ class DecryptedDatabase:
 
         if not self._path.is_file():
             raise FileNotFoundError(f"数据库不存在: {self._path}")
-        with open(self._path, "rb") as handle:
-            handle.seek(self._layout.header_size)
-            page1 = handle.read(self._layout.page_size)
-        if len(page1) < self._layout.page_size:
-            raise DatabaseError(f"数据库文件过小，无法读取 Page 1: {self._path}")
+        page1 = self._read_page1()
         self._salt = page1[: self._layout.salt_size]
-        if not cipher.verify_page1(page1):
-            raise WrongKeyError(self._path)
-        header = self._decrypt_page1(page1)
+        header = cipher.decrypt_page(page1, 1, self._salt)
         self._page1_page_count = struct.unpack(">I", header[28:32])[0]
+
+    # ------------------------------------------------------------------
+    def _read_page1(self) -> bytes:
+        """读取并校验 Page 1，撕裂读时重试，密钥错误时快速失败。"""
+        previous: bytes | None = None
+        for attempt in range(self._retries + 1):
+            with open(self._path, "rb") as handle:
+                handle.seek(self._layout.header_size)
+                page1 = handle.read(self._layout.page_size)
+            if len(page1) < self._layout.page_size:
+                raise DatabaseError(f"数据库文件过小，无法读取 Page 1: {self._path}")
+            if self._cipher.verify_page1(page1):
+                return page1
+            if previous == page1:
+                # 重读结果一致，说明不是并发写入撕裂，而是密钥不匹配
+                break
+            previous = page1
+            if attempt < self._retries:
+                time.sleep(0.002 * (attempt + 1))
+        raise WrongKeyError(self._path)
 
     # ------------------------------------------------------------------
     @property
@@ -102,9 +125,6 @@ class DecryptedDatabase:
         return self._path.with_name(self._path.name + "-wal")
 
     # ------------------------------------------------------------------
-    def _decrypt_page1(self, page1: bytes) -> bytes:
-        return self._cipher.decrypt_page(page1, 1, self._salt)
-
     def _wal_snapshot(self) -> WalSnapshot:
         if not self._enable_wal:
             return EMPTY_SNAPSHOT
@@ -116,17 +136,30 @@ class DecryptedDatabase:
         return DatabaseStatus(
             path=self._path,
             page_size=self._layout.page_size,
-            page_count=self._page1_page_count,
+            page_count=wal.page_count or self._page1_page_count,
             wal_frames=wal.total_frames,
-            wal_applied=wal.applied_frames,
+            wal_commits=wal.commits,
+            wal_pages=len(wal.pages),
             wal_stale=wal.stale_frames,
-            wal_page_count=wal.page_count,
+            wal_skipped=wal.skipped_frames,
         )
+
+    def boundary_error(self) -> LockPageBoundaryError | None:
+        """页号覆盖 SQLite 锁字节页时返回可读的错误对象。"""
+        status = self.status()
+        lock_page = self._layout.lock_page()
+        if status.page_count < lock_page:
+            return None
+        return LockPageBoundaryError(self._path, lock_page, status.page_count)
 
     # ------------------------------------------------------------------
     @contextlib.contextmanager
     def connect(self) -> Iterator[apsw.Connection]:
         """打开一个只读连接，退出时自动卸载 VFS。"""
+        if self._layout.header_size:
+            error = self.boundary_error()
+            if error is not None:
+                raise error
         wal = self._wal_snapshot()
         vfs = DecryptedVFS(
             self._cipher,
@@ -144,13 +177,12 @@ class DecryptedDatabase:
                 vfs=vfs.vfs_name,
             )
         except Exception:
+            vfs.clear_cache()
             unregister(vfs)
             raise
         try:
             yield conn
         finally:
             conn.close()
+            vfs.clear_cache()
             unregister(vfs)
-
-    def __repr__(self) -> str:  # pragma: no cover - 调试辅助
-        return f"DecryptedDatabase({self._path})"

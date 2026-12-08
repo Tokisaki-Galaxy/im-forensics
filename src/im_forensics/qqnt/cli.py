@@ -27,17 +27,23 @@ if str(PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(PKG_ROOT))
 
 try:
+    from im_forensics.db import DatabaseError
+    from im_forensics.db.layout import QQNT_LAYOUT
     from im_forensics.qqnt.chat.excel_writer import QQChatExporter
     from im_forensics.qqnt.chat.service import QQChatService
     from im_forensics.qqnt.common.config import MESSAGE_DB, PROFILE_DB, QQConfigManager
     from im_forensics.qqnt.common.contact_resolver import QQContactResolver
+    from im_forensics.qqnt.common.db_locator import QQNTLocator
     from im_forensics.qqnt.common.time_utils import format_duration
     from im_forensics.qqnt.db import QQStore
 except ImportError:
+    from im_forensics.db import DatabaseError
+    from im_forensics.db.layout import QQNT_LAYOUT
     from chat.excel_writer import QQChatExporter
     from chat.service import QQChatService
     from common.config import MESSAGE_DB, PROFILE_DB, QQConfigManager
     from common.contact_resolver import QQContactResolver
+    from common.db_locator import QQNTLocator
     from common.time_utils import format_duration
     from db import QQStore
 
@@ -54,29 +60,54 @@ def ensure_ready(verbose: bool = False) -> tuple[QQChatService, QQContactResolve
 
 
 def handle_doctor(args: argparse.Namespace) -> None:
-    store = QQStore.from_config()
-    print("=" * 66)
+    manager = QQConfigManager()
+    if args.set_account is not None:
+        try:
+            uin, db_dir = QQNTLocator(manager).set_account(
+                int(args.set_account) if args.set_account else None
+            )
+        except FileNotFoundError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(f"[完成] 已切换账号 {uin}: {db_dir}")
+
+    store = QQStore.from_config(config_manager=manager)
+    print("=" * 72)
     print("QQ NT 在线库体检")
-    print("=" * 66)
+    print("=" * 72)
     print(f"账号    : {store.uin}")
     print(f"数据目录: {store.db_dir}")
-    print("-" * 66)
-    print(f"{'库':<22}{'大小':>10}{'页数':>10}{'WAL已提交':>12}{'WAL陈旧帧':>12}")
+    print("-" * 72)
+    print(f"{'库':<20}{'大小':>10}{'页数':>10}{'WAL页':>8}{'陈旧帧':>8}  状态")
+
     for name in (MESSAGE_DB, PROFILE_DB):
-        database = store.database(name)
-        status = database.status()
+        if not store.path(name).is_file():
+            print(f"{name:<20}{'缺失':>10}  跳过")
+            continue
+        try:
+            status = store.database(name).status()
+        except (DatabaseError, OSError) as exc:
+            print(f"{name:<20}{'无法打开':>10}  {exc}")
+            continue
+        note = ""
+        if status.page_count >= QQNT_LAYOUT.lock_page():
+            note = f"跨过锁字节页 {QQNT_LAYOUT.lock_page()}，相关表无法寻址"
         print(
-            f"{name:<22}{status.size_bytes / 1048576:>9.1f}M"
-            f"{status.page_count:>10}{status.wal_applied:>12}{status.wal_stale:>12}"
+            f"{name:<20}{status.size_bytes / 1048576:>9.1f}M"
+            f"{status.page_count:>10}{status.wal_pages:>8}{status.wal_stale:>8}  {note}"
         )
-    print("-" * 66)
+    print("-" * 72)
 
     service = QQChatService(store, QQContactResolver(store), my_uin=store.uin)
     started = time.time()
-    peers = service.get_c2c_peers()
+    try:
+        peers = service.get_c2c_peers()
+    except Exception as exc:
+        print(f"[警告] 私聊统计失败: {type(exc).__name__}: {exc}")
+        peers = []
     print(f"私聊联系人: {len(peers)} 位，最近互动: {peers[0]['last_time_str'] if peers else '(无)'}")
     print(f"统计耗时  : {time.time() - started:.2f}s (仅解密实际命中的页)")
-    print("=" * 66)
+    print("=" * 72)
 
 
 def handle_contacts(args: argparse.Namespace) -> None:
@@ -329,7 +360,11 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="subcommand", required=True, help="可用操作模块")
 
     # 1. doctor
-    subparsers.add_parser("doctor", help="体检在线库与密钥 (不生成副本)")
+    doctor_p = subparsers.add_parser("doctor", help="体检在线库与密钥 (不生成副本)")
+    doctor_p.add_argument(
+        "--set-account", nargs="?", const="", default=None,
+        help="显式切换账号并写入配置，可指定 QQ 号，缺省取第一个发现的账号",
+    )
 
     # 2. contacts
     contacts_p = subparsers.add_parser("contacts", help="查看所有存在私聊记录的联系人")

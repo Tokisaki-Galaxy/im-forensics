@@ -35,7 +35,7 @@ def test_committed_frames_are_applied(tmp_path, wechat_key):
         wal_salt=WAL_SALT,
     )
     snapshot = load_wal(str(encrypted) + "-wal", cipher, salt)
-    assert snapshot.applied_frames == 1
+    assert snapshot.commits == 1
     assert snapshot.page_count == 2
     assert snapshot.pages[5] == _page(1)
     assert snapshot.pages[6] == _page(2)

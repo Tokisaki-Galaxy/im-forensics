@@ -73,6 +73,12 @@ im_forensics/qqnt/
    查询走 `im_forensics.db` 的自定义 VFS，只解密实际命中的页；WAL 中的已
    提交帧在用户态回放，因此读到的是客户端当前这一刻的数据。
 
+5. **锁字节页限制**
+   `nt_msg.db` 超过 262145 页时，私有头造成的页号偏移会让真实数据页落在
+   SQLite 保留的锁字节页上，库整体不可寻址。`connect()` 会抛
+   `LockPageBoundaryError` 并说明“不代表数据损坏”，`doctor` 会在状态列标注。
+   `profile_info.db` 不受影响。
+
 ---
 
 ## Python 调用示例
