@@ -9,7 +9,7 @@ import apsw
 import pytest
 
 from im_forensics.db import DecryptedDatabase, PageCipher
-from im_forensics.db.errors import LockBytePageExclusion, PageAuthError
+from im_forensics.db.errors import PageAuthError
 from im_forensics.db.layout import QQNT_LAYOUT, WECHAT_LAYOUT
 from im_forensics.db.vfs import DecryptedVFS
 
@@ -146,59 +146,52 @@ def test_wal_later_commit_wins(tmp_path, wechat_key):
     vfs.unregister()
 
 
-def test_lock_page_boundary_detection(tmp_path, wechat_key, qqnt_key):
-    """越过锁字节页时必须能被识别，connect 明确拒绝而不是返回损坏数据。
+def _extend_past_lock_page(path, layout):
+    """把库文件扩到包含锁字节页。NTFS 延迟分配，不会真占 1GiB 磁盘。"""
+    want = layout.page_size * (layout.lock_page + 2)
+    with open(path, "ab") as handle:
+        handle.truncate(want)
+    return want
 
-    页数来自库头声明：把 Page 1 的页数字段改成越过锁字节位的值即可让
-    真实文件走完整链路，不需要造一个 1GiB 的大文件。
+
+def test_database_containing_lock_page_stays_readable(tmp_path, wechat_key, qqnt_key):
+    """库包含锁字节页时不能整体拒绝：其余页照常可读，只给出风险提示。
+
+    SQLite 核心永远不读写锁字节页，库长大到包含它之后，只有真正引用到该页
+    的查询才会报损坏。整体判死会误杀所有超过 1GiB 的库。
     """
-    # 先在普通库上确认不误报
     database, _salt, _plain = _make_db(tmp_path, wechat_key)
-    assert database.boundary_error() is None
+    assert database.lock_page_warning() is None
     assert database.page_count < WECHAT_LAYOUT.lock_page
 
-    # 构造一个声明了越界页数的库：替换 Page 1 的页数字段后重新加密
-    raw = bytearray((tmp_path / "plain.db").read_bytes())
-    assert len(raw) > WECHAT_LAYOUT.page_size
-    raw[28:32] = WECHAT_LAYOUT.lock_page.to_bytes(4, "big")
-    big_plain = tmp_path / "big_plain.db"
-    big_plain.write_bytes(bytes(raw))
+    _extend_past_lock_page(database.path, WECHAT_LAYOUT)
+    big = DecryptedDatabase(database.path, PageCipher(WECHAT_LAYOUT, wechat_key))
+    assert big.page_count > WECHAT_LAYOUT.lock_page
 
-    target = tmp_path / "big.db"
-    encrypt_database(big_plain, target, WECHAT_LAYOUT, wechat_key)
-    big = DecryptedDatabase(target, PageCipher(WECHAT_LAYOUT, wechat_key))
+    warning = big.lock_page_warning()
+    assert warning is not None
+    assert str(WECHAT_LAYOUT.lock_page) in warning
+    assert big.status().first_blocked == WECHAT_LAYOUT.lock_page
 
-    error = big.boundary_error()
-    assert isinstance(error, LockBytePageExclusion)
-    assert error.lock_page == 262145
-    assert error.first_blocked == 262145
-    assert "不代表数据损坏" in str(error)
-    with pytest.raises(LockBytePageExclusion):
-        with big.connect():
-            pass
+    # 关键：连接必须成功，且能读出实际数据
+    with big.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM demo").fetchone()[0] == 200
 
     # QQ 布局（1024 字节私有头）走同样的真实加密文件链路
-    qq_plain = bytearray((tmp_path / "plain.db").read_bytes())
-    qq_plain[28:32] = QQNT_LAYOUT.lock_page.to_bytes(4, "big")
-    (tmp_path / "qq_plain.db").write_bytes(bytes(qq_plain))
     qq_target = tmp_path / "qq.db"
-    encrypt_database(tmp_path / "qq_plain.db", qq_target, QQNT_LAYOUT, qqnt_key)
+    encrypt_database(tmp_path / "plain.db", qq_target, QQNT_LAYOUT, qqnt_key)
+    _extend_past_lock_page(qq_target, QQNT_LAYOUT)
     qq_db = DecryptedDatabase(qq_target, PageCipher(QQNT_LAYOUT, qqnt_key))
-    qq_error = qq_db.boundary_error()
-    assert isinstance(qq_error, LockBytePageExclusion)
-    assert qq_error.lock_page == 262145
-    assert "1GiB" in str(qq_error)
-    with pytest.raises(LockBytePageExclusion):
-        with qq_db.connect():
-            pass
+    assert qq_db.lock_page_warning() is not None
+    with qq_db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM demo").fetchone()[0] == 200
 
 
-def test_wal_pushing_database_past_lock_page_is_detected(tmp_path, wechat_key):
-    """WAL 把库撑过 1GiB 时，微信库也要报越界（不能静默读出错页）。"""
+def test_wal_pushing_database_past_lock_page_still_readable(tmp_path, wechat_key):
+    """WAL 把库撑过 1GiB 时同样只提示，不拒绝连接。"""
     database, salt, _plain = _make_db(tmp_path, wechat_key)
-    assert database.boundary_error() is None
+    assert database.lock_page_warning() is None
 
-    # 只写 WAL 头与一帧，让 dbsize 声明越过锁字节页
     write_wal(
         str(database.path) + "-wal",
         [(2, WECHAT_LAYOUT.lock_page, bytes(WECHAT_LAYOUT.page_size))],
@@ -208,6 +201,7 @@ def test_wal_pushing_database_past_lock_page_is_detected(tmp_path, wechat_key):
     )
     status = database.status()
     assert status.first_blocked == WECHAT_LAYOUT.lock_page
-    with pytest.raises(LockBytePageExclusion):
-        with database.connect():
-            pass
+    assert database.lock_page_warning() is not None
+    # 不阻断连接：能打开并读到 schema，说明没被整体判死
+    with database.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] >= 1

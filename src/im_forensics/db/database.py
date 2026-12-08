@@ -7,10 +7,10 @@
 - 每次 :meth:`connect` 重新读取 WAL，拿到当前已提交状态
 - 以只读 ``immutable=1`` 方式挂载自定义 VFS，不产生任何副本文件
 
-SQLite 把文件 1GiB 偏移（4096 字节页下第 262145 页）留给锁字节，页管理器
-拒绝读写这一页及其后的二级映射表。微信库没有私有头，页号与文件偏移对齐，
-只有 WAL 把库撑过 1GiB 时才会撞上；QQ NT 的私有头让页号整体偏移一页，库
-一旦够大就必然越过保留位。两种情况都由 :meth:`boundary_error` 明确报告。
+SQLite 把文件 1GiB 偏移（4096 字节页下第 262145 页）留给锁字节，核心永远
+不读写这一页。库长大到包含该页后，其余页仍能正常读取，只有真正需要读到该
+页的查询才会报 ``CorruptError``。:meth:`lock_page_warning` 给出这个风险，
+不阻断连接。
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from typing import Iterator
 import apsw
 
 from .cipher import PageCipher
-from .errors import DatabaseError, LockBytePageExclusion, WrongKeyError
+from .errors import DatabaseError, WrongKeyError
 from .layout import PageLayout
 from .wal import EMPTY_SNAPSHOT, WalSnapshot, load_wal
 from .vfs import DecryptedVFS, unregister
@@ -161,28 +161,24 @@ class DecryptedDatabase:
             first_blocked=first_blocked,
         )
 
-    def boundary_error(self) -> LockBytePageExclusion | None:
-        """数据跨过锁字节页时返回带说明的错误对象。"""
+    def lock_page_warning(self) -> str | None:
+        """库包含 SQLite 锁字节页时返回一句风险说明，否则 ``None``。
+
+        这不是错误：锁字节页由 SQLite 跳过，其余页照常读取。只有当查询真正
+        需要读这一页时才会失败，所以只提示不阻断。
+        """
         status = self.status()
         if status.first_blocked is None:
             return None
-        if self._layout.header_size:
-            reason = (
-                f"共 {status.page_count} 页，含 1024 字节私有头后整库尺寸已越过 1GiB 保留位"
-            )
-        else:
-            reason = "库已超过 1GiB 保留位"
-        return LockBytePageExclusion(
-            self._path, self._layout.lock_page, status.first_blocked, reason
+        return (
+            f"库包含 SQLite 锁字节页（第 {self._layout.lock_page} 页），"
+            "SQLite 不读写该页；引用到它的查询会报损坏，其余数据可正常读取。"
         )
 
     # ------------------------------------------------------------------
     @contextlib.contextmanager
     def connect(self) -> Iterator[apsw.Connection]:
         """打开一个只读连接，退出时自动卸载 VFS。"""
-        error = self.boundary_error()
-        if error is not None:
-            raise error
         wal = self._wal_snapshot()
         vfs = DecryptedVFS(
             self._cipher,

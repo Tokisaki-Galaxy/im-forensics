@@ -94,7 +94,7 @@ def handle_doctor(args: argparse.Namespace) -> None:
             continue
         note_parts = []
         if status.blocked:
-            note_parts.append("不可用（跨过锁字节页）")
+            note_parts.append("含锁字节页，引用它的查询会失败")
         if status.wal_ignored:
             note_parts.append("WAL 版本不符已忽略，实际页数未知")
         note = "  ".join(note_parts)
@@ -105,18 +105,8 @@ def handle_doctor(args: argparse.Namespace) -> None:
         )
     print("-" * 72)
 
-    boundary = None
-    if store.path(MESSAGE_DB).is_file():
-        try:
-            boundary = store.database(MESSAGE_DB).boundary_error()
-        except (DatabaseError, OSError, RuntimeError):
-            boundary = None
-
     started = time.time()
-    if boundary is not None:
-        print("私聊联系人: 因锁字节页限制跳过（见上方说明）")
-        print("统计耗时  : 未执行")
-    elif not store.path(MESSAGE_DB).is_file():
+    if not store.path(MESSAGE_DB).is_file():
         print("私聊联系人: nt_msg.db 缺失，跳过")
     else:
         service = QQChatService(store, QQContactResolver(store), my_uin=store.uin)
@@ -453,7 +443,7 @@ def main() -> None:
         return
     try:
         handler(args)
-    except DatabaseError as exc:
+    except (DatabaseError, OSError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         sys.exit(1)
 

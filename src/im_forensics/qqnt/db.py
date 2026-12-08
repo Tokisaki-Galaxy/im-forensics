@@ -69,9 +69,9 @@ class QQStore:
 
         return QQKeyExtractor(self._config).get_or_extract_key(self.path(name))
 
-    def boundary_error(self, name: str):
-        """库页号跨过 SQLite 锁字节页时返回可读错误。"""
-        return self.database(name).boundary_error()
+    def lock_page_warning(self, name: str) -> str | None:
+        """库包含 SQLite 锁字节页时返回风险说明。"""
+        return self.database(name).lock_page_warning()
 
     def database(self, name: str) -> DecryptedDatabase:
         cached = self._databases.get(name)

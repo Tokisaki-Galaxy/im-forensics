@@ -84,7 +84,7 @@ class QQChatService:
             query = """
             SELECT "40030" as peer, count(*) as cnt, max("40050") as last_time
             FROM c2c_msg_table
-            WHERE "40030" IS NOT NULL AND "40030" > 0
+            WHERE "40030" IS NOT NULL AND "40030" > 0 AND "40013" != 3
             GROUP BY "40030"
             ORDER BY last_time DESC
             """

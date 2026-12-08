@@ -103,7 +103,8 @@ def qq_live(tmp_path, qqnt_key, config_file):
         (1, MY_UIN, BASE_TIME + 600, "起床了"),
         (0, PEER_UIN, BASE_TIME + 900, "今天很热"),
         (0, PEER_UIN, BASE_TIME + 1200, "晚上再说"),
-        (3, PEER_UIN, BASE_TIME + 1500, "对方撤回了一条消息"),
+        # 系统消息发送者为 0，且不计入会话条数
+        (3, 0, BASE_TIME + 1500, "对方撤回了一条消息"),
     ]
     return _build_qq_db(tmp_path, qqnt_key, config_file, rows)
 
@@ -131,7 +132,7 @@ def test_chat_service(qq_live):
     service = QQChatService(store, QQContactResolver(store))
     peers = service.get_c2c_peers()
     assert peers[0]["peer_uin"] == PEER_UIN
-    assert peers[0]["message_count"] == 5
+    assert peers[0]["message_count"] == 4
 
     recent = service.get_recent(PEER_UIN, limit=10)
     assert [message.display_text for message in recent] == [
@@ -145,7 +146,7 @@ def test_chat_service(qq_live):
     assert [message.is_system for message in recent] == [False, False, False, False, True]
 
     report = service.analyze_relationship(PEER_UIN)
-    # 系统消息不计入发言量
+    # 系统消息 peer 为 0，本就不属于这个会话
     assert report["volume_metrics"]["total_messages"] == 4
     assert report["volume_metrics"]["my_messages"] == 1
 
@@ -219,3 +220,30 @@ def test_nighttime_latency_includes_small_hours(tmp_path, qqnt_key, config_file)
     assert latency["peer"]["nighttime_median_delay_sec"] == 120
     assert latency["me"]["daytime_median_delay_sec"] == 0
     assert latency["peer"]["daytime_median_delay_sec"] == 0
+
+
+def test_system_message_inside_conversation_is_skipped(tmp_path, qqnt_key, config_file):
+    """系统消息即使挂在会话里，也不计入发言量与连续发送。"""
+    from im_forensics.qqnt.common.contact_resolver import QQContactResolver
+
+    base = BASE_TIME
+    rows = [
+        (0, PEER_UIN, base + 60, "在吗"),
+        (3, PEER_UIN, base + 120, "对方正在输入"),
+        (1, MY_UIN, base + 180, "在"),
+    ]
+    _build_qq_db(tmp_path, qqnt_key, config_file, rows)
+
+    store = QQStore.from_config()
+    service = QQChatService(store, QQContactResolver(store))
+    report = service.analyze_relationship(PEER_UIN)
+
+    assert report["volume_metrics"]["total_messages"] == 2
+    assert report["volume_metrics"]["my_messages"] == 1
+    assert report["volume_metrics"]["peer_messages"] == 1
+    # 系统消息不打断连续计数：对方 1 条、我 1 条
+    assert report["burst_metrics"]["peer_max_consecutive_messages"] == 1
+    assert report["burst_metrics"]["my_max_consecutive_messages"] == 1
+    # 系统消息不进入小时分布
+    total_hours = sum(report["hourly_distribution"])
+    assert total_hours == 2

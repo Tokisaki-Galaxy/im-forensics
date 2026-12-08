@@ -62,12 +62,17 @@ class PageLayout:
     def lock_page(self) -> int:
         """SQLite 逻辑页号中的锁字节页（1 基）。
 
-        SQLite 把文件 1GiB 偏移留给锁字节，页管理器拒绝读写这一页。
+        SQLite 把文件 1GiB 偏移留给锁字节，核心永远不读写这一页。库一旦
+        长大到包含该页，任何真正需要读到它的查询都会失败。
         """
         return PENDING_BYTE // self.page_size + 1
 
     def blocked_from(self, page_count: int) -> int | None:
-        """物理页数是否覆盖锁字节页；覆盖时返回该页号，否则 ``None``。"""
+        """页数是否包含锁字节页；包含时返回该页号，否则 ``None``。
+
+        这只用于提示风险，不代表整库不可用。锁字节页之外的数据照常可读，
+        只有引用到该页的查询才会失败。
+        """
         if page_count < self.lock_page:
             return None
         return self.lock_page

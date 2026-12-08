@@ -164,10 +164,12 @@ class DecryptedVFS(apsw.VFS):
         self._cache.clear()
 
     def xOpen(self, name, flags):
-        if flags[0] & _WRITE_FLAGS:
-            raise OSError("在线数据库为只读挂载，拒绝写入")
+        # SQLite 的 sorter 与临时表会以写标志打开临时文件（name 为 None），
+        # 那是它自己的工作区，不属于源库，必须放行。
         if name is None:
             return apsw.VFSFile("", name, flags)
+        if flags[0] & _WRITE_FLAGS:
+            raise OSError("在线数据库为只读挂载，拒绝写入")
         return DecryptedFile(self, name, flags)
 
     # ------------------------------------------------------------------

@@ -227,20 +227,21 @@ def handle_doctor(args: argparse.Namespace) -> None:
     )
     if boundary:
         print(
-            f"[注意] {', '.join(boundary)} 的体积越过 SQLite 锁字节页（第 262145 页），"
-            "该页及其后无法寻址。若主要来自 WAL，可暂停微信、等待检查点完成后再读。"
+            f"[注意] {', '.join(boundary)} 含 SQLite 锁字节页（第 262145 页），"
+            "SQLite 不读写该页，引用到它的查询会报损坏，其余数据照常可读。"
         )
     print("提示: 所有查询都在线按页解密，不会写出任何副本文件。")
     print("=" * 78)
 
 
 def handle_export(args: argparse.Namespace) -> None:
-    if args.from_file:
+    from_file = getattr(args, "from_file", None)
+    if from_file:
         try:
             from im_forensics.wechat.chat.preprocessor import process_xlsx_to_compact_csv
         except ImportError:
             from chat.preprocessor import process_xlsx_to_compact_csv
-        xlsx_p = Path(args.from_file)
+        xlsx_p = Path(from_file)
         if not xlsx_p.exists():
             print(f"[错误] 文件不存在: {xlsx_p}", file=sys.stderr)
             sys.exit(1)
@@ -528,7 +529,7 @@ def main() -> None:
         return
     try:
         handler(args)
-    except DatabaseError as exc:
+    except (DatabaseError, OSError) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         sys.exit(1)
 

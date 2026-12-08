@@ -118,7 +118,7 @@ def calculate_chat_metrics(
             if prev_sender != sender and delta_sec >= 0:
                 hour = dt.hour
                 is_day = 9 <= hour < 18
-                is_night = 18 <= hour < 24
+                is_night = not is_day
 
                 if is_user:
                     user_latencies_all.append(delta_sec)
