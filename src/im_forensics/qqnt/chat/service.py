@@ -248,51 +248,51 @@ class QQChatService:
                 if day_str not in daily_series:
                     daily_series[day_str] = {"total": 0, "me": 0, "peer": 0}
                 daily_series[day_str]["total"] += 1
-            if msg.is_self:
-                daily_series[day_str]["me"] += 1
-            else:
-                daily_series[day_str]["peer"] += 1
+                if msg.is_self:
+                    daily_series[day_str]["me"] += 1
+                else:
+                    daily_series[day_str]["peer"] += 1
 
-            # 连续发送分析
-            if cur_sender == msg.is_self:
-                cur_consecutive += 1
-            else:
-                cur_sender = msg.is_self
-                cur_consecutive = 1
+                # 连续发送分析
+                if cur_sender == msg.is_self:
+                    cur_consecutive += 1
+                else:
+                    cur_sender = msg.is_self
+                    cur_consecutive = 1
 
-            if msg.is_self:
-                my_max_consecutive = max(my_max_consecutive, cur_consecutive)
-            else:
-                peer_max_consecutive = max(peer_max_consecutive, cur_consecutive)
+                if msg.is_self:
+                    my_max_consecutive = max(my_max_consecutive, cur_consecutive)
+                else:
+                    peer_max_consecutive = max(peer_max_consecutive, cur_consecutive)
 
-            # 回复延迟与追发判定
-            if prev_msg:
-                gap = msg.msg_time - prev_msg.msg_time
-                if gap >= 0:
-                    if prev_msg.is_self == msg.is_self:
-                        # 追发判定：同一人两次发送间隔 >= 30 分钟
-                        if gap >= follow_up_gap_sec:
-                            if msg.is_self:
-                                my_follow_ups += 1
-                            else:
-                                peer_follow_ups += 1
-                    else:
-                        # 身份切换：回复延迟
-                        hour = dt.hour
-                        if msg.is_self:
-                            all_delays_me.append(gap)
-                            if 9 <= hour < 18:
-                                daytime_delays_me.append(gap)
-                            elif 18 <= hour < 24:
-                                nighttime_delays_me.append(gap)
+                # 回复延迟与追发判定
+                if prev_msg:
+                    gap = msg.msg_time - prev_msg.msg_time
+                    if gap >= 0:
+                        if prev_msg.is_self == msg.is_self:
+                            # 追发判定：同一人两次发送间隔 >= 30 分钟
+                            if gap >= follow_up_gap_sec:
+                                if msg.is_self:
+                                    my_follow_ups += 1
+                                else:
+                                    peer_follow_ups += 1
                         else:
-                            all_delays_peer.append(gap)
-                            if 9 <= hour < 18:
-                                daytime_delays_peer.append(gap)
-                            elif 18 <= hour < 24:
-                                nighttime_delays_peer.append(gap)
+                            # 身份切换：回复延迟
+                            hour = dt.hour
+                            if msg.is_self:
+                                all_delays_me.append(gap)
+                                if 9 <= hour < 18:
+                                    daytime_delays_me.append(gap)
+                                elif 18 <= hour < 24:
+                                    nighttime_delays_me.append(gap)
+                            else:
+                                all_delays_peer.append(gap)
+                                if 9 <= hour < 18:
+                                    daytime_delays_peer.append(gap)
+                                elif 18 <= hour < 24:
+                                    nighttime_delays_peer.append(gap)
 
-            prev_msg = msg
+                prev_msg = msg
 
         def median(lst: List[float]) -> float:
             if not lst:

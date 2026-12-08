@@ -68,7 +68,7 @@ class PageLayout:
         return PENDING_BYTE // self.page_size + 1
 
     def blocked_from(self, page_count: int) -> int | None:
-        """物理页数是否跨过锁字节页；跨过时返回该页号，否则 ``None``。"""
+        """物理页数是否覆盖锁字节页；覆盖时返回该页号，否则 ``None``。"""
         if page_count < self.lock_page:
             return None
         return self.lock_page

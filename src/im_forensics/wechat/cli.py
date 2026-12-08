@@ -201,9 +201,12 @@ def handle_doctor(args: argparse.Namespace) -> None:
         total_wal += status.wal_pages
         if status.blocked:
             boundary.append(relative)
-        note = ""
+        note_parts = []
+        if status.blocked:
+            note_parts.append("跨过锁字节页")
         if status.wal_ignored:
-            note = "  WAL 版本不符已忽略"
+            note_parts.append("WAL 版本不符已忽略，实际页数未知")
+        note = "".join(f"  {part}" for part in note_parts)
         print(
             f"{relative:<32}{status.size_bytes / 1048576:>9.1f}M"
             f"{status.page_count:>10}{status.wal_pages:>8}{status.wal_commits:>6}"
@@ -218,12 +221,14 @@ def handle_doctor(args: argparse.Namespace) -> None:
         contacts = 0
 
     print("-" * 78)
-    print(f"库数量 {len(targets)}，总页数 {total_pages}，WAL 生效页 {total_wal}，联系人 {contacts}")
+    print(
+        f"库数量 {len(targets)}，总页数（含 WAL 生效页）{total_pages}，"
+        f"WAL 生效页 {total_wal}，联系人 {contacts}"
+    )
     if boundary:
         print(
-            f"[注意] {', '.join(boundary)} 的 WAL 已把库撑过 SQLite 锁字节页（第 262145 页），"
-            "之后的页需要二级映射表，SQLite 把该位置清零，可能读成零页或错页。"
-            "建议暂停微信、等待检查点完成后再读。"
+            f"[注意] {', '.join(boundary)} 的体积越过 SQLite 锁字节页（第 262145 页），"
+            "该页及其后无法寻址。若主要来自 WAL，可暂停微信、等待检查点完成后再读。"
         )
     print("提示: 所有查询都在线按页解密，不会写出任何副本文件。")
     print("=" * 78)

@@ -166,3 +166,29 @@ def test_cli_doctor_smoke(qq_live, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "QQ NT 在线库体检" in output
     assert "nt_msg.db" in output
+
+
+def test_analyze_relationship_aggregates_every_message(qq_live):
+    """关系指标必须遍历全部消息，不能只统计最后一条。"""
+    from im_forensics.qqnt.common.contact_resolver import QQContactResolver
+
+    store = QQStore.from_config()
+    service = QQChatService(store, QQContactResolver(store))
+    report = service.analyze_relationship(PEER_UIN)
+
+    daily = report["daily_series"]
+    assert sum(day["total"] for day in daily.values()) == 4
+    assert sum(day["me"] + day["peer"] for day in daily.values()) == 4
+    for day in daily.values():
+        assert day["me"] + day["peer"] == day["total"]
+
+    burst = report["burst_metrics"]
+    # 消息顺序：对方、我、对方、对方 → 我方最长连续 1 条，对方 2 条
+    assert burst["my_max_consecutive_messages"] == 1
+    assert burst["peer_max_consecutive_messages"] == 2
+    assert burst["peer_follow_ups_after_30min"] == 0
+    assert burst["my_follow_ups_after_30min"] == 0
+
+    latency = report["latency_metrics"]
+    assert latency["me"]["median_delay_sec"] == 300
+    assert latency["peer"]["median_delay_sec"] > 0

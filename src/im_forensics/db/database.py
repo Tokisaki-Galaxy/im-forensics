@@ -146,9 +146,8 @@ class DecryptedDatabase:
     def status(self) -> DatabaseStatus:
         """读取当前页数与 WAL 状态，用于体检与日志。"""
         wal = self._wal_snapshot()
-        lock_page = self._layout.lock_page
         effective_pages = max(self._page_count, wal.page_count or 0)
-        first_blocked = lock_page if effective_pages >= lock_page else None
+        first_blocked = self._layout.blocked_from(effective_pages)
         return DatabaseStatus(
             path=self._path,
             page_size=self._layout.page_size,
@@ -169,14 +168,19 @@ class DecryptedDatabase:
             return None
         if self._layout.header_size:
             reason = (
-                f"共 {status.page_count} 页，1024 字节私有头让页号偏移一页，"
-                "真实数据落在 SQLite 锁字节位上"
+                f"共 {status.page_count} 页，含 1024 字节私有头后整库尺寸已越过 1GiB 保留位"
             )
         else:
-            reason = "库已超过 1GiB，锁字节页之后需要二级页映射表，SQLite 无法寻址"
+            reason = "库已超过 1GiB 保留位"
         return LockBytePageExclusion(
             self._path, self._layout.lock_page, status.first_blocked, reason
         )
+
+    def wal_note(self) -> str | None:
+        """WAL 未能解析时的说明，供 doctor 提示实际页数未知。"""
+        if self._wal_snapshot().ignored:
+            return "WAL 版本不符已忽略，实际页数未知"
+        return None
 
     # ------------------------------------------------------------------
     @contextlib.contextmanager

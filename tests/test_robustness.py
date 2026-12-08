@@ -147,23 +147,39 @@ def test_wal_later_commit_wins(tmp_path, wechat_key):
 
 
 def test_lock_page_boundary_detection(tmp_path, wechat_key):
-    """交叉锁字节页时必须能被识别，并且 connect 明确拒绝而不是返回损坏数据。"""
+    """越过锁字节页时必须能被识别，connect 明确拒绝而不是返回损坏数据。
+
+    页数来自库头声明：把 Page 1 的页数字段改成越过锁字节位的值即可让
+    真实文件走完整链路，不需要造一个 1GiB 的大文件。
+    """
+    # 先在普通库上确认不误报
     database, _salt, _plain = _make_db(tmp_path, wechat_key)
     assert database.boundary_error() is None
+    assert database.page_count < WECHAT_LAYOUT.lock_page
 
-    # 用主库头声明一个越过锁字节位的页数，模拟真实大库
-    database._page_count = WECHAT_LAYOUT.lock_page
-    error = database.boundary_error()
+    # 构造一个声明了越界页数的库：替换 Page 1 的页数字段后重新加密
+    raw = bytearray((tmp_path / "plain.db").read_bytes())
+    assert len(raw) > WECHAT_LAYOUT.page_size
+    raw[28:32] = WECHAT_LAYOUT.lock_page.to_bytes(4, "big")
+    big_plain = tmp_path / "big_plain.db"
+    big_plain.write_bytes(bytes(raw))
+
+    target = tmp_path / "big.db"
+    encrypt_database(big_plain, target, WECHAT_LAYOUT, wechat_key)
+    big = DecryptedDatabase(target, PageCipher(WECHAT_LAYOUT, wechat_key))
+
+    error = big.boundary_error()
     assert isinstance(error, LockBytePageExclusion)
     assert error.lock_page == 262145
+    assert error.first_blocked == 262145
     assert "不代表数据损坏" in str(error)
     with pytest.raises(LockBytePageExclusion):
-        with database.connect():
+        with big.connect():
             pass
 
-    # QQ 布局有 1024 字节私有头，同样要报告
-    database._layout = QQNT_LAYOUT
-    assert database.boundary_error().lock_page == 262145
+    # QQ 布局（1024 字节私有头）同样要报告
+    big._layout = QQNT_LAYOUT
+    assert big.boundary_error().lock_page == 262145
 
 
 def test_wal_pushing_database_past_lock_page_is_detected(tmp_path, wechat_key):

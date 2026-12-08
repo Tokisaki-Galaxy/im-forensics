@@ -92,11 +92,12 @@ def handle_doctor(args: argparse.Namespace) -> None:
         except (DatabaseError, OSError, RuntimeError) as exc:
             print(f"{name:<20}{'无法打开':>10}  {exc}")
             continue
-        note = ""
+        note_parts = []
         if status.blocked:
-            note = "不可用（跨过锁字节页）"
-        elif status.wal_ignored:
-            note = "WAL 版本不符已忽略"
+            note_parts.append("不可用（跨过锁字节页）")
+        if status.wal_ignored:
+            note_parts.append("WAL 版本不符已忽略，实际页数未知")
+        note = "  ".join(note_parts)
         print(
             f"{name:<20}{status.size_bytes / 1048576:>9.1f}M"
             f"{status.page_count:>10}{status.wal_pages:>8}{status.wal_commits:>6}"
@@ -104,7 +105,6 @@ def handle_doctor(args: argparse.Namespace) -> None:
         )
     print("-" * 72)
 
-    note = ""
     boundary = None
     if store.path(MESSAGE_DB).is_file():
         try:
@@ -112,7 +112,6 @@ def handle_doctor(args: argparse.Namespace) -> None:
         except (DatabaseError, OSError, RuntimeError):
             boundary = None
 
-    service = QQChatService(store, QQContactResolver(store), my_uin=store.uin)
     started = time.time()
     if boundary is not None:
         print("私聊联系人: 因锁字节页限制跳过（见上方说明）")
@@ -120,6 +119,7 @@ def handle_doctor(args: argparse.Namespace) -> None:
     elif not store.path(MESSAGE_DB).is_file():
         print("私聊联系人: nt_msg.db 缺失，跳过")
     else:
+        service = QQChatService(store, QQContactResolver(store), my_uin=store.uin)
         try:
             peers = service.get_c2c_peers()
             print(
