@@ -167,7 +167,14 @@ class DecryptedVFS(apsw.VFS):
         # SQLite 的 sorter 与临时表会以写标志打开临时文件（name 为 None），
         # 那是它自己的工作区，不属于源库，必须放行。
         if name is None:
-            return apsw.VFSFile("", name, flags)
+            try:
+                return apsw.VFSFile("", name, flags)
+            except apsw.Error as exc:
+                # 排序溢出到临时文件时才会走到这里，目录不可用是常见原因
+                raise OSError(
+                    "SQLite 无法创建临时文件，排序与临时表需要可写的临时目录；"
+                    f"请检查 TEMP/TMP 指向的目录是否存在且可写（{exc}）"
+                ) from exc
         if flags[0] & _WRITE_FLAGS:
             raise OSError("在线数据库为只读挂载，拒绝写入")
         return DecryptedFile(self, name, flags)

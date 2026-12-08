@@ -10,7 +10,7 @@ import pytest
 
 from im_forensics.db import DecryptedDatabase, PageCipher
 from im_forensics.db.errors import PageAuthError
-from im_forensics.db.layout import QQNT_LAYOUT, WECHAT_LAYOUT, PageLayout
+from im_forensics.db.layout import WECHAT_LAYOUT, PageLayout
 from im_forensics.db.vfs import DecryptedVFS
 
 from helpers import build_sqlite, encrypt_database, read_database_pages, write_wal
@@ -228,3 +228,22 @@ def test_wal_pushing_database_past_lock_page_still_readable(tmp_path, wechat_key
     # 不阻断连接：能打开并读到 schema，说明没被整体判死
     with database.connect() as conn:
         assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] >= 1
+
+
+def test_missing_temp_dir_gives_readable_error(monkeypatch):
+    """临时文件打不开时，报错要说清是临时目录，而不是甩 SQLite 的原始错误。"""
+    import apsw
+
+    from im_forensics.db.vfs import DecryptedVFS
+
+    def boom(*args, **kwargs):
+        raise apsw.CantOpenError("unable to open database file")
+
+    monkeypatch.setattr(apsw, "VFSFile", boom)
+    vfs = DecryptedVFS(PageCipher(WECHAT_LAYOUT, bytes(range(32))), bytes(16))
+
+    with pytest.raises(OSError) as info:
+        vfs.xOpen(None, (apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE, 0))
+    message = str(info.value)
+    assert "临时" in message
+    assert "TEMP" in message
