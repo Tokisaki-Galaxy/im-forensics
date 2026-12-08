@@ -1,0 +1,168 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from im_forensics.config import Config
+from im_forensics.db.layout import QQNT_LAYOUT
+from im_forensics.qqnt.chat.service import QQChatService
+from im_forensics.qqnt.common.config import MESSAGE_DB, PROFILE_DB, QQConfigManager
+from im_forensics.qqnt.db import QQStore
+
+from helpers import build_sqlite, encrypt_database
+
+MY_UIN = 10001
+PEER_UIN = 20002
+BASE_TIME = 1_700_000_000
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def _field(tag: int, wire: int, payload: bytes) -> bytes:
+    key = _varint((tag << 3) | wire)
+    if wire == 0:
+        return key + _varint(int.from_bytes(payload, "big"))
+    return key + _varint(len(payload)) + payload
+
+
+def qq_text_blob(text: str) -> bytes:
+    element = _field(45002, 0, b"\x01") + _field(45101, 2, text.encode("utf-8"))
+    return _field(40800, 2, element)
+
+
+@pytest.fixture
+def qq_live(tmp_path, qqnt_key, config_file):
+    nt_db = tmp_path / "Tencent Files" / str(MY_UIN) / "nt_qq" / "nt_db"
+    nt_db.mkdir(parents=True)
+
+    profile_plain = build_sqlite(
+        tmp_path / "profile_plain.db",
+        [
+            'CREATE TABLE profile_info_v6("1000" TEXT, "1001" TEXT, "1002" INTEGER, '
+            '"20002" TEXT, "20009" TEXT)',
+            f'INSERT INTO profile_info_v6 VALUES ("uid_peer", "qid_peer", {PEER_UIN}, "PeerNick", "PeerRemark")',
+            f'INSERT INTO profile_info_v6 VALUES ("uid_me", "", {MY_UIN}, "MeNick", "")',
+        ],
+    )
+    encrypt_database(profile_plain, nt_db / PROFILE_DB, QQNT_LAYOUT, qqnt_key)
+
+    msg_plain = build_sqlite(
+        tmp_path / "msg_plain.db",
+        [
+            'CREATE TABLE c2c_msg_table("40001" INTEGER PRIMARY KEY, "40050" INTEGER, '
+            '"40013" INTEGER, "40030" INTEGER, "40033" INTEGER, "40011" INTEGER, "40800" BLOB)',
+        ],
+    )
+    rows = [
+        (0, PEER_UIN, "早上好"),
+        (1, MY_UIN, "起床了"),
+        (0, PEER_UIN, "今天很热"),
+        (0, PEER_UIN, "晚上再说"),
+    ]
+    import sqlite3
+
+    conn = sqlite3.connect(str(msg_plain))
+    for index, (direction, sender, text) in enumerate(rows, start=1):
+        conn.execute(
+            'INSERT INTO c2c_msg_table VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (
+                index,
+                BASE_TIME + index * 300,
+                direction,
+                PEER_UIN,
+                sender,
+                1,
+                qq_text_blob(text),
+            ),
+        )
+    conn.commit()
+    conn.close()
+    encrypt_database(msg_plain, nt_db / MESSAGE_DB, QQNT_LAYOUT, qqnt_key)
+
+    salts = {}
+    for name in (MESSAGE_DB, PROFILE_DB):
+        with open(nt_db / name, "rb") as handle:
+            handle.seek(QQNT_LAYOUT.header_size)
+            salts[name] = handle.read(QQNT_LAYOUT.salt_size).hex()
+
+    config = Config(config_file)
+    config.update_section(
+        "qqnt",
+        {
+            "uin": MY_UIN,
+            "db_dir": str(nt_db),
+            "databases": {
+                name: {"salt": salt, "key": qqnt_key.hex()} for name, salt in salts.items()
+            },
+        },
+    )
+    config.save()
+    return nt_db
+
+
+def test_store_reads_live_database(qq_live):
+    store = QQStore.from_config()
+    assert store.uin == MY_UIN
+    with store.connect_messages() as conn:
+        assert conn.execute("SELECT count(*) FROM c2c_msg_table").fetchone()[0] == 4
+
+
+def test_contact_resolver(qq_live):
+    from im_forensics.qqnt.common.contact_resolver import QQContactResolver
+
+    store = QQStore.from_config()
+    resolver = QQContactResolver(store)
+    assert resolver.get_display_name(PEER_UIN) == "PeerRemark"
+    assert resolver.resolve_target("PeerNick").uin == PEER_UIN
+
+
+def test_chat_service(qq_live):
+    from im_forensics.qqnt.common.contact_resolver import QQContactResolver
+
+    store = QQStore.from_config()
+    service = QQChatService(store, QQContactResolver(store))
+    peers = service.get_c2c_peers()
+    assert peers[0]["peer_uin"] == PEER_UIN
+    assert peers[0]["message_count"] == 4
+
+    recent = service.get_recent(PEER_UIN, limit=10)
+    assert [message.display_text for message in recent] == [
+        "早上好",
+        "起床了",
+        "今天很热",
+        "晚上再说",
+    ]
+    assert [message.is_self for message in recent] == [False, True, False, False]
+
+    report = service.analyze_relationship(PEER_UIN)
+    assert report["volume_metrics"]["total_messages"] == 4
+    assert report["volume_metrics"]["my_messages"] == 1
+
+    hits = service.search_messages("很热", peer_uin=PEER_UIN)
+    assert len(hits) == 1
+
+
+def test_config_key_is_bound_to_salt(qq_live):
+    manager = QQConfigManager()
+    assert manager.get_key(MESSAGE_DB) is not None
+    assert manager.get_key(MESSAGE_DB, salt_hex="00" * 16) is None
+
+
+def test_cli_doctor_smoke(qq_live, monkeypatch, capsys):
+    from im_forensics.qqnt.cli import main
+
+    monkeypatch.setattr(sys, "argv", ["qqnt-cli", "doctor"])
+    main()
+    output = capsys.readouterr().out
+    assert "QQ NT 在线库体检" in output
+    assert "nt_msg.db" in output

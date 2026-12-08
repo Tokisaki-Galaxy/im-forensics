@@ -31,8 +31,13 @@ PAGE_READONLY = 0x02
 PAGE_EXECUTE_READ = 0x20
 PAGE_EXECUTE_READWRITE = 0x40
 
-kernel32 = ctypes.windll.kernel32
-psapi = ctypes.windll.psapi
+kernel32 = ctypes.windll.kernel32 if os.name == "nt" else None
+psapi = ctypes.windll.psapi if os.name == "nt" else None
+
+
+def _require_windows() -> None:
+    if kernel32 is None:
+        raise RuntimeError("QQ NT 密钥提取依赖 Windows 进程内存读取，仅支持 Windows")
 
 
 class MEMORY_BASIC_INFORMATION(ctypes.Structure):
@@ -98,6 +103,7 @@ def find_qq_pids() -> List[int]:
 
 def is_wrapper_node_loaded(pid: int) -> bool:
     """检查指定 PID 进程是否加载了 wrapper.node 模块"""
+    _require_windows()
     h_proc = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
     if not h_proc:
         return False
@@ -123,6 +129,7 @@ def scan_process_memory_for_keys(pid: int, targets: dict) -> dict:
     targets: {salt_hex: (db_name, page1_raw)}
     返回: {db_name: (salt_hex, key_hex)}
     """
+    _require_windows()
     h_proc = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
     if not h_proc:
         return {}

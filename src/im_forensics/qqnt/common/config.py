@@ -1,93 +1,80 @@
 # -*- coding: utf-8 -*-
-"""QQ NT 配置文件管理模块
+"""QQ NT 数据库配置管理。
 
-负责管理本地缓存配置（包含已知账号、数据库路径与已提取的解密密钥）。
-一次提取成功后持久化落盘，后续操作直接复用，不再重复探测进程内存。
+QQ NT 每个库有独立的 salt 与密钥，提取成功后写回配置文件，后续直接复用。
 """
 
-import json
-import os
-from pathlib import Path
-from typing import Any, Dict, Optional
+from __future__ import annotations
 
-# 默认优先寻找仓库根目录下的 config.json，或模块目录下的 config.json
-# Path(__file__) 为 src/im_forensics/qqnt/common/config.py
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
-REPO_CONFIG_PATH = Path(__file__).resolve().parent.parent.parent.parent.parent / "config.json"
-FALLBACK_CONFIG_PATH = Path("data/qqnt_cache/config.json").resolve()
+from pathlib import Path
+from typing import Optional
+
+from ...config import Config
+
+PROFILE_DB = "profile_info.db"
+MESSAGE_DB = "nt_msg.db"
 
 
 class QQConfigManager:
-    """管理 QQ NT 工具配置与密钥持久化"""
+    """QQ NT 账号、路径与密钥配置。"""
 
-    def __init__(self, config_path: Optional[Path] = None):
-        env_config = os.environ.get("QQNT_CONFIG_PATH")
-        if config_path:
-            self.config_path = config_path
-        elif env_config:
-            self.config_path = Path(env_config).resolve()
-        elif REPO_CONFIG_PATH.exists():
-            self.config_path = REPO_CONFIG_PATH
-        else:
-            self.config_path = DEFAULT_CONFIG_PATH
-        self.data: Dict[str, Any] = self._load()
+    def __init__(
+        self,
+        config_path: Optional[Path] = None,
+        config: Optional[Config] = None,
+    ):
+        self._config = config or Config(config_path)
 
-    def _load(self) -> Dict[str, Any]:
-        target = self.config_path
-        if not target.exists() and FALLBACK_CONFIG_PATH.exists():
-            target = FALLBACK_CONFIG_PATH
+    @property
+    def config(self) -> Config:
+        return self._config
 
-        if target.exists():
-            try:
-                with open(target, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {
-            "uin": None,
-            "db_dir": None,
-            "cache_dir": "data/qqnt_cache",
-            "databases": {}
-        }
-
-    def save(self) -> None:
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
-
+    # ------------------------------------------------------------------
     def get_uin(self) -> Optional[int]:
-        return self.data.get("uin")
+        value = self._config.section("qqnt").get("uin")
+        return int(value) if value else None
 
     def set_uin(self, uin: int) -> None:
-        self.data["uin"] = uin
+        self._config.update_section("qqnt", {"uin": int(uin)})
 
     def get_db_dir(self) -> Optional[str]:
-        return self.data.get("db_dir")
+        value = self._config.section("qqnt").get("db_dir")
+        return str(value) if value else None
 
-    def set_db_dir(self, db_dir: str) -> None:
-        self.data["db_dir"] = str(Path(db_dir).resolve())
+    def set_db_dir(self, db_dir: str | Path) -> None:
+        self._config.update_section("qqnt", {"db_dir": str(Path(db_dir).resolve())})
 
-    def get_cache_dir(self) -> Path:
-        cache_dir = self.data.get("cache_dir", "data/qqnt_cache")
-        p = Path(cache_dir)
-        if not p.is_absolute():
-            p = (Path(__file__).resolve().parent.parent.parent.parent / p).resolve()
-        return p
+    def get_output_dir(self) -> Path:
+        value = self._config.section("qqnt").get("output_dir")
+        if value:
+            path = Path(str(value)).expanduser()
+            if not path.is_absolute():
+                path = self._config.path.parent / path
+            return path.resolve()
+        return (Path.cwd() / "exports").resolve()
 
+    # ------------------------------------------------------------------
     def get_key(self, db_name: str, salt_hex: Optional[str] = None) -> Optional[str]:
-        """获取指定数据库的缓存密钥；若提供 salt_hex，必须 salt 匹配才返回"""
-        dbs = self.data.get("databases", {})
-        info = dbs.get(db_name)
-        if not info:
+        """返回指定库的缓存密钥；提供 salt 时必须匹配才返回。"""
+        databases = self._config.section("qqnt").get("databases")
+        if not isinstance(databases, dict):
             return None
-        if salt_hex and info.get("salt") and info.get("salt").lower() != salt_hex.lower():
+        info = databases.get(db_name)
+        if not isinstance(info, dict):
             return None
-        return info.get("key")
+        cached_salt = info.get("salt")
+        if salt_hex and cached_salt and str(cached_salt).lower() != salt_hex.lower():
+            return None
+        key = info.get("key")
+        return str(key) if key else None
 
     def set_key(self, db_name: str, salt_hex: str, key_hex: str) -> None:
-        if "databases" not in self.data:
-            self.data["databases"] = {}
-        self.data["databases"][db_name] = {
-            "salt": salt_hex.lower(),
-            "key": key_hex.lower()
-        }
+        section = self._config.section("qqnt")
+        databases = section.get("databases")
+        if not isinstance(databases, dict):
+            databases = {}
+            section["databases"] = databases
+        databases[db_name] = {"salt": salt_hex.lower(), "key": key_hex.lower()}
+
+    def save(self) -> None:
+        self._config.save()

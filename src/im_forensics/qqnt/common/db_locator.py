@@ -5,7 +5,6 @@
 支持配置优先、Z 盘优先及系统用户文档目录回退。
 """
 
-import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 

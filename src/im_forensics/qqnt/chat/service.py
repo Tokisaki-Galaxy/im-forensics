@@ -6,15 +6,15 @@
 """
 
 import datetime
-import json
-import sqlite3
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional
 
+from ..common.config import MESSAGE_DB
 from ..common.contact_resolver import QQContactResolver
 from ..common.time_utils import format_timestamp
 from ..crypto.proto_parser import QQMsgContentParser
+from ..db import QQStore
 
 
 @dataclass
@@ -35,15 +35,19 @@ class C2CMessage:
 class QQChatService:
     """QQ NT 聊天记录服务"""
 
-    def __init__(self, decrypted_msg_db: Path, contact_resolver: QQContactResolver, my_uin: int):
-        self.db_path = Path(decrypted_msg_db).resolve()
+    def __init__(
+        self,
+        store: QQStore,
+        contact_resolver: QQContactResolver,
+        my_uin: Optional[int] = None,
+    ):
+        self.store = store
         self.contact_resolver = contact_resolver
-        self.my_uin = my_uin
+        self.my_uin = int(my_uin) if my_uin else store.uin
 
-    def _get_connection(self) -> sqlite3.Connection:
-        if not self.db_path.exists():
-            raise FileNotFoundError(f"解密消息库不存在: {self.db_path}")
-        return sqlite3.connect(self.db_path)
+    @property
+    def db_path(self) -> Path:
+        return self.store.path(MESSAGE_DB)
 
     def _row_to_message(self, row: tuple) -> C2CMessage:
         msg_id, msg_time, msg_direction, peer_uin, sender_uin, msg_type, msg_blob = row
@@ -72,9 +76,8 @@ class QQChatService:
 
     def get_c2c_peers(self) -> List[Dict[str, Any]]:
         """获取所有发生过私聊的联系人及消息汇总"""
-        conn = self._get_connection()
-        cur = conn.cursor()
-        try:
+        with self.store.connect_messages() as conn:
+            cur = conn.cursor()
             query = """
             SELECT "40030" as peer, count(*) as cnt, max("40050") as last_time
             FROM c2c_msg_table
@@ -97,14 +100,11 @@ class QQChatService:
                     "remark": c.remark if c else ""
                 })
             return results
-        finally:
-            conn.close()
 
     def get_recent(self, peer_uin: int, limit: int = 50) -> List[C2CMessage]:
         """获取与指定 peer 的最新 N 条私聊记录（按时间正序）"""
-        conn = self._get_connection()
-        cur = conn.cursor()
-        try:
+        with self.store.connect_messages() as conn:
+            cur = conn.cursor()
             query = """
             SELECT "40001", "40050", "40013", "40030", "40033", "40011", "40800"
             FROM c2c_msg_table
@@ -116,8 +116,6 @@ class QQChatService:
             rows = cur.fetchall()
             messages = [self._row_to_message(r) for r in reversed(rows)]
             return messages
-        finally:
-            conn.close()
 
     def search_messages(
         self,
@@ -127,9 +125,8 @@ class QQChatService:
         max_results: int = 50
     ) -> List[Dict[str, Any]]:
         """全文检索私聊消息并附带上下文"""
-        conn = self._get_connection()
-        cur = conn.cursor()
-        try:
+        with self.store.connect_messages() as conn:
+            cur = conn.cursor()
             if peer_uin:
                 sql = """
                 SELECT "40001", "40050", "40013", "40030", "40033", "40011", "40800"
@@ -178,8 +175,6 @@ class QQChatService:
                     "context": context_msgs
                 })
             return results
-        finally:
-            conn.close()
 
     def get_ranking(self, top_n: int = 20) -> List[Dict[str, Any]]:
         """获取私聊活跃度排行榜"""
@@ -188,9 +183,8 @@ class QQChatService:
 
     def analyze_relationship(self, peer_uin: int) -> Dict[str, Any]:
         """计算与指定联系人的深度关系动力学指标（对齐 AGENTS.md 子代理一量化基线规范）"""
-        conn = self._get_connection()
-        cur = conn.cursor()
-        try:
+        with self.store.connect_messages() as conn:
+            cur = conn.cursor()
             sql = """
             SELECT "40001", "40050", "40013", "40030", "40033", "40011", "40800"
             FROM c2c_msg_table
@@ -356,5 +350,3 @@ class QQChatService:
                 "hourly_distribution": hourly_counts,
                 "daily_series": daily_series
             }
-        finally:
-            conn.close()
