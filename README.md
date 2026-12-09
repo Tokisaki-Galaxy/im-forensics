@@ -66,7 +66,12 @@ wechat-cli rank -n 15
 wechat-cli analyze -c "张三" -o analysis.json
 wechat-cli export -c "张三" --format both
 wechat-cli sns -c "张三" --download-media
+wechat-cli media -c "张三" -o out/images    # 图片 .dat 解密
+wechat-cli voice -c "张三" -o out/voices    # 语音 SILK 转 wav
 ```
+
+`voice` 默认输出 wav，需要先 `pip install pilk`（Skype SILK 编解码绑定）。
+不想装依赖时用 `--format silk`，只把微信格式还原成标准 SILK 封装，交给别的工具转码即可。
 
 ### 2. QQ NT CLI (`qqnt-cli`)
 

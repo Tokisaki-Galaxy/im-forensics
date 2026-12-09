@@ -138,6 +138,16 @@ def build_parser() -> argparse.ArgumentParser:
     media_p.add_argument("--ffmpeg", default=None, help="ffmpeg 可执行文件路径 (用于转换 wxgf 容器, 默认从 PATH 查找)")
     media_p.add_argument("--json", action="store_true", help="以结构化 JSON 输出结果")
 
+    # 8. 本地语音消息导出 (voice)
+    voice_p = subparsers.add_parser("voice", help="导出联系人的本地语音消息并转成 wav (微信 4.x SILK)")
+    voice_p.add_argument("-c", "-t", "--contact", "--target", dest="contact", required=True, help="目标联系人 (微信ID/备注名/昵称)")
+    voice_p.add_argument("-s", "--since", "--start", dest="since", default=None, help="起始时间 (例如 2026-08-01, 0801)")
+    voice_p.add_argument("-u", "-e", "--until", "--end", dest="until", default=None, help="截止时间 (例如 2026-09-10, 0910)")
+    voice_p.add_argument("-o", "--output-dir", "--out-dir", dest="output_dir", required=True, help="语音输出目录")
+    voice_p.add_argument("-d", "--db-dir", default=None, help="微信在线 db_storage 目录")
+    voice_p.add_argument("--format", dest="fmt", default="wav", choices=("wav", "silk"), help="输出格式 (wav 需要 pilk, silk 只还原封装)")
+    voice_p.add_argument("--json", action="store_true", help="以结构化 JSON 输出结果")
+
     return parser
 
 
@@ -509,6 +519,41 @@ def handle_media(args: argparse.Namespace) -> None:
     print("=" * 66)
 
 
+def handle_voice(args: argparse.Namespace) -> None:
+    try:
+        from im_forensics.wechat.media.voice_export import VoiceExportService
+    except ImportError:
+        from media.voice_export import VoiceExportService
+
+    service = VoiceExportService(db_dir=args.db_dir)
+    res = service.export(
+        contact=args.contact,
+        out_dir=args.output_dir,
+        since=args.since,
+        until=args.until,
+        fmt=args.fmt,
+    )
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    print("=" * 66)
+    print(f"语音导出: {res['contact']} ({res['peer']})")
+    print("=" * 66)
+    print(f"  格式    : {res['format']}")
+    print(f"  语音消息: {res['total']} 条，已导出 {res['exported']} 条")
+    if res["failed"] or res["skipped"]:
+        print(f"  失败    : {res['failed']} 条，跳过 {res['skipped']} 条")
+    print(f"  输出目录: {res['output_dir']}")
+    print("-" * 66)
+    for m in res["messages"]:
+        flag = f"{m['duration']}s" if m["output_file"] else "缺失"
+        detail = f"{m['size'] / 1024:.0f}KB" if not m["note"] else m["note"]
+        print(f"  [{m['time']}] {flag:<6} {detail}")
+    print("=" * 66)
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -523,6 +568,7 @@ def main() -> None:
         "rank": handle_rank,
         "sns": handle_sns,
         "media": handle_media,
+        "voice": handle_voice,
     }
     handler = handlers.get(args.subcommand)
     if handler is None:

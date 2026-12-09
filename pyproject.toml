@@ -23,6 +23,10 @@ dev = [
     "black",
     "flake8",
 ]
+# 微信语音 SILK 转 wav 需要；只用 --format silk 或图片导出时不需要
+voice = [
+    "pilk>=0.2.4",
+]
 
 [project.scripts]
 wechat-cli = "im_forensics.wechat.cli:main"
