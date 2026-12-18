@@ -84,9 +84,14 @@ def test_search_filters_role_and_adds_context(service):
 
 def test_multiple_text_parts_form_one_message(service):
     conn = sqlite3.connect(service.store.db_path)
+    conn.execute("DELETE FROM session_part WHERE message_id = 'msg_2' AND type = 'text'")
     conn.execute(
         "INSERT INTO session_part VALUES ('msg_2', 'ses_alpha', 2, 'text', NULL, 2000, 2000, ?)",
         (json.dumps({"text": "跨分片命中。"}),),
+    )
+    conn.execute(
+        "INSERT INTO session_part VALUES ('msg_2', 'ses_alpha', 0, 'text', NULL, 2000, 2000, ?)",
+        (json.dumps({"text": "可以按关键词检索。"}),),
     )
     conn.commit()
     conn.close()
@@ -108,6 +113,34 @@ def test_search_limit_and_recency(service):
     results = service.search("关键词", max_results=1)
     assert len(results) == 1
     assert results[0]["match"]["message_id"] == "msg_new"
+
+
+def test_newer_cross_part_match_wins_limit(service):
+    conn = sqlite3.connect(service.store.db_path)
+    conn.execute("INSERT INTO session_v2 VALUES ('ses_beta', '新会话', 'Z:/new', NULL, 1000, 6000)")
+    add_message(conn, "ses_beta", "msg_new", 1, "assistant", 6000, "前半段关键词")
+    conn.execute(
+        "INSERT INTO session_part VALUES ('msg_new', 'ses_beta', 1, 'text', NULL, 6000, 6000, ?)",
+        (json.dumps({"text": "后半段"}),),
+    )
+    conn.commit()
+    conn.close()
+    results = service.search("关键词", max_results=1)
+    assert results[0]["match"]["message_id"] == "msg_new"
+    results = service.search("前半段关键词后半段", max_results=1)
+    assert results[0]["match"]["message_id"] == "msg_new"
+
+
+def test_context_counts_visible_messages_not_seq(service):
+    conn = sqlite3.connect(service.store.db_path)
+    conn.execute(
+        "INSERT INTO session_message VALUES ('hidden', 'ses_alpha', 'assistant', 3, 2500, 2500, '{}')"
+    )
+    conn.execute("UPDATE session_message SET seq = 10 WHERE id = 'msg_4'")
+    conn.commit()
+    conn.close()
+    results = service.search("可见正文", context_window=1)
+    assert [item["message_id"] for item in results[0]["context"]] == ["msg_2", "msg_3", "msg_4"]
 
 
 def test_ambiguous_prefix_and_bad_json(service):

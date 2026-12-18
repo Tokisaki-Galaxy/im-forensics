@@ -186,74 +186,21 @@ class OpenCodeService:
         if not query:
             raise ValueError("检索关键词不能为空")
         selected_session = self.resolve_session(session_id) if session_id else None
-        # 数据库先按 JSON 正文筛候选，避免把数 GB 的消息元数据载入 Python。
-        candidate_sql = f"""
-            SELECT m.session_id, m.id
-            FROM session_v2 s
-            JOIN session_message m ON m.session_id = s.id
-            LEFT JOIN session_part p
-              ON p.session_id = m.session_id AND p.message_id = m.id AND p.type = 'text'
-            WHERE s.parent_id IS NULL AND m.type IN ('user', 'assistant')
-              AND ((m.type = 'user' AND instr(lower(json_extract(m.data, '$.text')), lower(?)) > 0)
-                   OR (m.type = 'assistant' AND instr(lower(json_extract(p.data, '$.text')), lower(?)) > 0))
-              {f'AND s.id = ?' if selected_session else ''}
-              {f'AND m.type = ?' if role else ''}
-            GROUP BY m.session_id, m.id
-            ORDER BY s.time_updated DESC, m.seq DESC LIMIT ?
-        """
-        candidate_params: list[Any] = [query, query]
+        clauses = ["instr(lower(text), lower(?)) > 0"]
+        params: list[Any] = [query]
         if selected_session:
-            candidate_params.append(selected_session.id)
+            clauses.append("session_id = ?")
+            params.append(selected_session.id)
         if role:
-            candidate_params.append(role)
-        candidate_params.append(max_results)
+            clauses.append("role = ?")
+            params.append(role)
+        params.append(max_results)
+        sql = f"""
+            SELECT * FROM ({self._messages_sql(' AND '.join(clauses), join_sessions=True)})
+            ORDER BY session_updated DESC, seq DESC LIMIT ?
+        """
         with self.store.connect() as conn:
-            candidate_rows = conn.execute(candidate_sql, candidate_params).fetchall()
-            if not candidate_rows and role == "user":
-                return []
-            candidates = []
-            if candidate_rows:
-                placeholders = ",".join("(?, ?)" for _ in candidate_rows)
-                sql = f"""
-                    SELECT * FROM ({self._messages_sql(join_sessions=True)})
-                    WHERE (session_id, message_id) IN (VALUES {placeholders})
-                    ORDER BY session_updated DESC, seq DESC
-                """
-                candidates = conn.execute(sql, [value for row in candidate_rows for value in row]).fetchall()
-            # 候选 SQL 先取分片命中；这里补回同一消息的其他分片，支持跨分片关键词。
-            if len(candidates) < max_results:
-                extra_sql = f"""
-                    SELECT session_id, message_id FROM (
-                        SELECT m.session_id, m.id AS message_id, m.seq, s.time_updated,
-                               group_concat(json_extract(p.data, '$.text'), '') AS text
-                        FROM session_v2 s
-                        JOIN session_message m ON m.session_id = s.id
-                        LEFT JOIN session_part p
-                          ON p.session_id = m.session_id AND p.message_id = m.id AND p.type = 'text'
-                        WHERE s.parent_id IS NULL AND m.type = 'assistant'
-                          {f'AND s.id = ?' if selected_session else ''}
-                          {f'AND m.type = ?' if role else ''}
-                        GROUP BY m.session_id, m.id
-                    ) WHERE instr(lower(text), lower(?)) > 0
-                    ORDER BY time_updated DESC, seq DESC LIMIT ?
-                """
-                extra_params: list[Any] = []
-                if selected_session:
-                    extra_params.append(selected_session.id)
-                if role:
-                    extra_params.append(role)
-                extra_params.extend((query, max_results))
-                extra_rows = conn.execute(extra_sql, extra_params).fetchall()
-                known = {(row[0], row[1]) for row in candidates}
-                missing = [row for row in extra_rows if tuple(row) not in known]
-                if missing:
-                    extra_placeholders = ",".join("(?, ?)" for _ in missing)
-                    extra_fetch = f"""
-                        SELECT * FROM ({self._messages_sql(join_sessions=True)})
-                        WHERE (session_id, message_id) IN (VALUES {extra_placeholders})
-                    """
-                    candidates.extend(conn.execute(extra_fetch, [v for row in missing for v in row]).fetchall())
-                    candidates.sort(key=lambda row: (row[11], row[2]), reverse=True)
+            candidates = conn.execute(sql, params).fetchall()
             results = []
             for row in candidates:
                 message = self._message(row)
@@ -263,14 +210,19 @@ class OpenCodeService:
                 session = self._session_from_message(row)
                 context = []
                 if context_window:
-                    context_sql = f"""
-                        SELECT * FROM ({self._messages_sql("session_id = ? AND seq BETWEEN ? AND ?")})
-                        ORDER BY seq
+                    before_sql = f"""
+                        SELECT * FROM ({self._messages_sql("session_id = ? AND seq < ? AND text IS NOT NULL")})
+                        ORDER BY seq DESC LIMIT ?
                     """
-                    context = [self._message(item) for item in conn.execute(
-                        context_sql,
-                        (message.session_id, message.seq - context_window, message.seq + context_window),
-                    )]
+                    after_sql = f"""
+                        SELECT * FROM ({self._messages_sql("session_id = ? AND seq > ? AND text IS NOT NULL")})
+                        ORDER BY seq LIMIT ?
+                    """
+                    before = conn.execute(before_sql, (message.session_id, message.seq, context_window)).fetchall()
+                    after = conn.execute(after_sql, (message.session_id, message.seq, context_window)).fetchall()
+                    context = [self._message(item) for item in reversed(before)]
+                    context.append(message)
+                    context.extend(self._message(item) for item in after)
                 results.append({
                     "session": session.to_dict(),
                     "match": message.to_dict(),
@@ -286,16 +238,28 @@ class OpenCodeService:
             SELECT * FROM (
                 SELECT m.session_id, m.id AS message_id, m.seq, m.type AS role,
                        m.time_created, m.data AS message_data,
-                       COALESCE(json_group_array(p.data), '[]') AS part_data,
+                       COALESCE((
+                           SELECT json_group_array(p.data) FROM (
+                               SELECT p2.data FROM session_part p2
+                               WHERE p2.session_id = m.session_id AND p2.message_id = m.id
+                                 AND p2.type = 'text'
+                               ORDER BY p2.ordinal
+                           ) p
+                       ), '[]') AS part_data,
                        {session_columns},
                        CASE WHEN m.type = 'user' THEN json_extract(m.data, '$.text')
-                            ELSE json_extract(p.data, '$.text') END AS text
+                            ELSE COALESCE((
+                                SELECT group_concat(p.text, '') FROM (
+                                    SELECT json_extract(p2.data, '$.text') AS text
+                                    FROM session_part p2
+                                    WHERE p2.session_id = m.session_id AND p2.message_id = m.id
+                                      AND p2.type = 'text'
+                                    ORDER BY p2.ordinal
+                                ) p
+                            ), '') END AS text
                 FROM session_message m
                 {'JOIN session_v2 s ON s.id = m.session_id AND s.parent_id IS NULL' if join_sessions else ''}
-                LEFT JOIN session_part p
-                  ON p.session_id = m.session_id AND p.message_id = m.id AND p.type = 'text'
                 WHERE m.type IN ('user', 'assistant')
-                GROUP BY m.session_id, m.id
             ) WHERE {where or '1 = 1'}
         """
 
