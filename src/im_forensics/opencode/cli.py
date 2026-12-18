@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 
 from .service import OpenCodeService, OpenCodeStore
@@ -100,7 +101,7 @@ def main() -> None:
         parser.error("limit 必须大于 0，context 不能小于 0")
     try:
         args.handler(args)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         raise SystemExit(1)
 
