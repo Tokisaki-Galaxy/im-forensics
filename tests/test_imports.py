@@ -17,6 +17,8 @@ import pytest
         "im_forensics.db.wal",
         "im_forensics.wechat.db",
         "im_forensics.qqnt.db",
+        "im_forensics.opencode.service",
+        "im_forensics.opencode.cli",
     ],
 )
 def test_module_imports_standalone(module):
