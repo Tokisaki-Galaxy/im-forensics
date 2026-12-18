@@ -31,6 +31,7 @@ voice = [
 [project.scripts]
 wechat-cli = "im_forensics.wechat.cli:main"
 qqnt-cli = "im_forensics.qqnt.cli:main"
+opencode-cli = "im_forensics.opencode.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

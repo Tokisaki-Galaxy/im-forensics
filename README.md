@@ -1,6 +1,6 @@
 # IM-Forensics (即时通讯数据取证与关系分析工具库)
 
-针对微信 4.x 与 QQ NT 的本地数据取证、消息链路还原与关系动力学分析工具套件。
+针对微信 4.x、QQ NT 与 OpenCode V2 的本地数据取证、消息链路还原与关系动力学分析工具套件。
 
 **直接读取客户端在线数据库，不生成明文副本。** 查询走自定义只读 VFS，按页
 解密、按需加载，并回放 WAL 中的已提交帧，拿到的是客户端当前这一刻的数据。
@@ -19,7 +19,8 @@ im-forensics/
 │   │   ├── vfs.py       # 按页解密的只读 VFS + LRU 页缓存
 │   │   └── database.py  # 只读连接与库状态
 │   ├── wechat/          # 微信取证与分析模块
-│   └── qqnt/            # QQ NT 取证与分析模块
+│   ├── qqnt/            # QQ NT 取证与分析模块
+│   └── opencode/        # OpenCode V2 会话只读检索
 ├── tests/               # 合成加密库测试（不依赖真实数据）
 ├── pyproject.toml
 └── setup.cfg
@@ -82,6 +83,21 @@ qqnt-cli recent -c "李四" -n 20
 qqnt-cli analyze -c "1503896033" -o metrics.json
 qqnt-cli export -c "李四" --format compact
 ```
+
+### 3. OpenCode V2 CLI (`opencode-cli`)
+
+```bash
+opencode-cli sessions -n 20
+opencode-cli sessions -q "项目名" --json
+opencode-cli recent -s "ses_唯一前缀" -n 30
+opencode-cli search -q "关键词" -C 2 -n 20
+opencode-cli search -q "关键词" --role user --json
+```
+
+默认读取 `~/.local/share/opencode/opencode.db`，可用 `OPENCODE_DB` 或全局参数
+`--db` 覆盖。只查询 V2 的 `session_v2`、`session_message`、`session_part`，
+提取用户正文与助手可见回复，不展开推理、工具输出、账号或凭据表。子代理会话
+默认不进入全局列表和检索，可通过会话 ID 单独查看。
 
 ## 开发与测试
 
